@@ -23,6 +23,10 @@ namespace DisplaySwap
         public string TvBrand;           // "lg", "samsung", "sony", "roku", "custom" (empty = lg, from before brands)
         public string TvIp, TvMac, TvKey, TvName, TvDevicePath;
         public string TvOnCommand, TvOffCommand;   // custom: URL ("POST https://..." allowed) or command line
+
+        // What each sound output supported the last time it was on, so a profile's audio channels and
+        // spatial audio can still be edited while that output is off (e.g. the TV's screen is off).
+        public List<KnownAudioOutput> KnownAudio;
         public bool TvPaired
         {
             get
@@ -33,6 +37,13 @@ namespace DisplaySwap
                 return !string.IsNullOrEmpty(TvIp) && !string.IsNullOrEmpty(TvKey);
             }
         }
+    }
+
+    public class KnownAudioOutput
+    {
+        public string Id, Name;
+        public List<uint> Layouts;
+        public List<SpatialMode> Spatial;
     }
 
     /// <summary>Setup saved before a game session, plus who started the session (to spot sessions that
@@ -97,12 +108,12 @@ namespace DisplaySwap
         // DataContractJsonSerializer, not JavaScriptSerializer: the latter starts the ASP.NET runtime on first
         // use, which loads a native ASP.NET DLL that can take seconds (made every CLI call, i.e. every Playnite
         // game switch, 5 s slower and timed out the extension's --list).
-        static string ToJson<T>(T o)
+        internal static string ToJson<T>(T o)
         {
             var ser = new DataContractJsonSerializer(typeof(T));
             using (var ms = new MemoryStream()) { ser.WriteObject(ms, o); return Pretty(Encoding.UTF8.GetString(ms.ToArray())); }
         }
-        static T FromJson<T>(string s)
+        internal static T FromJson<T>(string s)
         {
             var ser = new DataContractJsonSerializer(typeof(T));
             using (var ms = new MemoryStream(Encoding.UTF8.GetBytes((s ?? "").TrimStart('﻿')))) return (T)ser.ReadObject(ms);
@@ -163,6 +174,63 @@ namespace DisplaySwap
         }
     }
 
+    /// <summary>
+    /// Receivers and TVs often only switch to a new channel layout (or Atmos on/off) once audio is actually
+    /// playing. After a switch changes the audio settings, play a couple of seconds of near-silence
+    /// (about -90 dB) on the default output, which the switch has just made the profile's output.
+    /// </summary>
+    public static class AudioWake
+    {
+        public const int Seconds = 2;
+
+        public static bool Needed(AudioApplyResult r)
+        {
+            return r != null && r.Plan != null && r.Plan.Steps.Count > 0 && !r.RolledBack;
+        }
+
+        public static void Start()
+        {
+            if (Demo.On) return;
+            // Not a background thread: a command-line switch waits for it before the process exits.
+            var t = new Thread(() => {
+                try
+                {
+                    Thread.Sleep(300);   // let the output settle after the format change
+                    using (var ms = new MemoryStream(NearSilentWav(Seconds * 1000)))
+                    using (var player = new System.Media.SoundPlayer(ms)) player.PlaySync();
+                }
+                catch (Exception e) { Log.Write("Wake-up sound failed: " + e.Message); }
+            }) { IsBackground = false, Name = "AudioWake" };
+            t.Start();
+        }
+
+        /// <summary>48 kHz 16-bit stereo WAV whose samples alternate +1/-1 (about -90 dBFS, at 24 kHz): inaudible,
+        /// but not digital zero, so nothing along the way treats it as "no sound".</summary>
+        public static byte[] NearSilentWav(int ms)
+        {
+            const int rate = 48000, ch = 2, bytesPerSample = 2;
+            int frames = rate * ms / 1000;
+            int dataLen = frames * ch * bytesPerSample;
+            var b = new byte[44 + dataLen];
+            Action<int, string> tag = (o, s) => Encoding.ASCII.GetBytes(s).CopyTo(b, o);
+            tag(0, "RIFF"); BitConverter.GetBytes(36 + dataLen).CopyTo(b, 4); tag(8, "WAVE");
+            tag(12, "fmt "); BitConverter.GetBytes(16).CopyTo(b, 16);
+            BitConverter.GetBytes((short)1).CopyTo(b, 20);                       // PCM
+            BitConverter.GetBytes((short)ch).CopyTo(b, 22);
+            BitConverter.GetBytes(rate).CopyTo(b, 24);
+            BitConverter.GetBytes(rate * ch * bytesPerSample).CopyTo(b, 28);
+            BitConverter.GetBytes((short)(ch * bytesPerSample)).CopyTo(b, 32);
+            BitConverter.GetBytes((short)16).CopyTo(b, 34);
+            tag(36, "data"); BitConverter.GetBytes(dataLen).CopyTo(b, 40);
+            for (int f = 0; f < frames; f++)
+            {
+                short v = (short)((f & 1) == 0 ? 1 : -1);
+                for (int c = 0; c < ch; c++) BitConverter.GetBytes(v).CopyTo(b, 44 + (f * ch + c) * bytesPerSample);
+            }
+            return b;
+        }
+    }
+
     public static class Log
     {
         static readonly object gate = new object();
@@ -211,8 +279,28 @@ namespace DisplaySwap
         /// <summary>Build a profile from whatever Windows is showing right now.</summary>
         public static Profile CaptureCurrent(string name)
         {
+            return CaptureCurrent(name, false);
+        }
+
+        /// <summary>includeAudioFormat is only for the "previous setup" snapshots (--remember / confirm-revert):
+        /// captures the default output's spatial mode, layout (when spatial is Off) and full-range mask.</summary>
+        public static Profile CaptureCurrent(string name, bool includeAudioFormat)
+        {
             var p = new Profile { Name = name, Hotkey = "" };
             RefreshFromCurrent(p);
+            if (includeAudioFormat)
+            {
+                try
+                {
+                    var def = Audio.Default();
+                    if (def != null)
+                    {
+                        var st = AudioFormat.Read(def.Id);
+                        AudioFormat.ApplySnapshotAudio(p, st);
+                    }
+                }
+                catch { }
+            }
             return p;
         }
 
@@ -277,11 +365,17 @@ namespace DisplaySwap
             return true;
         }
 
-        /// <summary>True when layout, HDR state, HDR colour profiles and (when known) sound output all match.</summary>
-        public static bool FullyMatches(Profile p, List<LiveDisplay> live, AudioDevice currentAudio)
+        /// <summary>True when layout, HDR state, HDR colour profiles, sound output and any saved audio format settings match.</summary>
+        public static bool FullyMatches(Profile p, List<LiveDisplay> live, AudioDevice currentAudio, AudioFormatState currentFormat = null)
         {
             if (!LayoutMatches(p, live)) return false;
             if (currentAudio != null && !string.IsNullOrEmpty(p.AudioName) && !SameAudio(currentAudio, p)) return false;
+            if (AudioFormat.HasOverrides(p))
+            {
+                if (string.IsNullOrEmpty(p.AudioName)) return false;
+                if (currentAudio == null || !SameAudio(currentAudio, p)) return false;
+                if (!AudioFormatMatches(p, currentFormat)) return false;
+            }
             foreach (var s in p.Displays)
             {
                 var d = live.First(x => x.Active && Same(x.DevicePath, s.DevicePath));
@@ -289,6 +383,29 @@ namespace DisplaySwap
                 if (d.HdrSupported && s.Hdr == "on" && !d.HdrOn) return false;
                 if (d.HdrSupported && s.Hdr == "off" && d.HdrOn) return false;
                 if (d.HdrSupported && !string.IsNullOrEmpty(s.Profile) && !Same(s.Profile, d.HdrProfile)) return false;
+            }
+            return true;
+        }
+
+        static bool AudioFormatMatches(Profile p, AudioFormatState s)
+        {
+            if (s == null || !s.Ok) return false;
+            if (p.SetChannels)
+            {
+                if (s.FormatMask != p.ChannelMask) return false;
+                if (!s.PhysicalSpeakers.HasValue || s.PhysicalSpeakers.Value != p.ChannelMask) return false;
+                if (p.SetFullRange)
+                {
+                    uint g = AudioFormat.GroupMask(p.ChannelMask);
+                    uint f = AudioFormat.NormalizeFullRange(p.FullRangeMask, p.ChannelMask);
+                    if (!AudioFormat.FullRangeMatches(s.FullRange, g, f)) return false;
+                }
+            }
+            if (p.SetSpatial)
+            {
+                string want = AudioFormat.EffectiveSpatial(p);
+                string have = AudioFormat.NormalizeGuid(s.ActiveSpatial) ?? AudioFormat.OffGuid;
+                if (want != have) return false;
             }
             return true;
         }
@@ -397,14 +514,52 @@ namespace DisplaySwap
 
             // Sound output. A screen's HDMI/DP audio appears a few seconds after the screen turns on.
             string audioProblem = null;
+            AudioDevice soundDev = null;
+            bool soundIsDefault = false;
             if (!string.IsNullOrEmpty(p.AudioName))
             {
-                var dev = Audio.WaitFor(p.AudioId, p.AudioName, 8000);
-                if (dev == null || !dev.Active) audioProblem = "sound output '" + p.AudioName + "' not available";
-                else if (!dev.IsDefault)
+                soundDev = Audio.WaitFor(p.AudioId, p.AudioName, 8000);
+                if (soundDev == null || !soundDev.Active) audioProblem = "sound output '" + p.AudioName + "' not available";
+                else if (!soundDev.IsDefault)
                 {
-                    log("Sound output -> " + dev.Name);
-                    try { Audio.SetDefault(dev.Id); } catch (Exception ex) { audioProblem = ex.Message; }
+                    log("Sound output -> " + soundDev.Name);
+                    try { Audio.SetDefault(soundDev.Id); } catch (Exception ex) { audioProblem = ex.Message; }
+                }
+                if (soundDev != null && soundDev.Active && audioProblem == null)
+                {
+                    if (soundDev.IsDefault) soundIsDefault = true;
+                    else
+                    {
+                        try { var nowDef = Audio.Default(); soundIsDefault = nowDef != null && string.Equals(nowDef.Id, soundDev.Id, StringComparison.OrdinalIgnoreCase); }
+                        catch { soundIsDefault = false; }
+                    }
+                }
+            }
+
+            // Optional per-profile audio channels, full-range speakers and spatial audio.
+            // Runs only when at least one of the three is enabled; otherwise no reads and no writes happen.
+            var audioSettingsProblems = new List<string>();
+            if (AudioFormat.HasOverrides(p))
+            {
+                string skip = AudioFormat.SkipReason(p, soundDev, soundIsDefault);
+                if (skip != null) { log(skip); audioSettingsProblems.Add(skip); }
+                else
+                {
+                    try
+                    {
+                        var ar = AudioFormat.Apply(p, AudioFormat.RealBackend, soundDev.Id, log);
+                        if (ar != null && ar.Problems != null) audioSettingsProblems.AddRange(ar.Problems);
+                        if (AudioWake.Needed(ar))
+                        {
+                            log("Playing near-silence for " + AudioWake.Seconds + " s so the receiver picks up the change");
+                            AudioWake.Start();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        string msg = "Audio settings: " + ex.Message;
+                        log(msg); audioSettingsProblems.Add(msg);
+                    }
                 }
             }
 
@@ -438,6 +593,7 @@ namespace DisplaySwap
                 if (d.HdrSupported && !string.IsNullOrEmpty(s.Profile) && !Same(d.HdrProfile, s.Profile)) problems.Add(s.Name + " profile is " + (d.HdrProfile ?? "none"));
             }
             if (audioProblem != null) problems.Add(audioProblem);
+            problems.AddRange(audioSettingsProblems);
 
             // LG TV power: switched away from the TV, so turn it off.
             if (tvKnown && settings.TvTurnOff && tvWasActive && !profileUsesTv)

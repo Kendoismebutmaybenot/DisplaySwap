@@ -16,3 +16,6 @@ previous-setup.json
 *.log
 *.reg
 *.bak*
+
+# unit-test build output
+tests/bin/

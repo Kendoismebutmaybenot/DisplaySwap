@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -22,14 +23,14 @@ using SD = System.Drawing;
 [assembly: AssemblyTitle("DisplaySwap")]
 [assembly: AssemblyProduct("DisplaySwap")]
 [assembly: AssemblyDescription("Switch between saved monitor/TV setups, with HDR, colour profiles and sound")]
-[assembly: AssemblyVersion("1.3.4.0")]
-[assembly: AssemblyFileVersion("1.3.4.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyFileVersion("1.4.0.0")]
 
 namespace DisplaySwap
 {
     public static class Program
     {
-        public const string Version = "1.3.4";
+        public const string Version = "1.4.0";
 
         /// <summary>Remember where DisplaySwap.exe lives (HKCU\Software\DisplaySwap\ExePath) so the Playnite
         /// extension can find it wherever the user unzipped it.</summary>
@@ -68,6 +69,7 @@ namespace DisplaySwap
                 }
                 else if (a == "--list") { foreach (var p in Store.Load().Profiles) Console.WriteLine(p.Name); return 0; }
                 else if (a == "--status") { foreach (var d in Displays.Live()) Console.WriteLine("{0} active={1} {2}x{3}@{4:F2} hdr={5} profile={6}", d.Name, d.Active, d.Width, d.Height, d.Hz, d.HdrOn, d.HdrProfile); return 0; }
+                else if (a == "--audio-state" && i + 1 < args.Length) return AudioStateCommandLine(args[++i]);
             }
 
             if (apply != null) return ApplyFromCommandLine(apply, remember);
@@ -79,16 +81,28 @@ namespace DisplaySwap
                 Updater.CleanUp();
             }
 
+            string suffix = InstanceSuffix();
+            string mutexName = MutexName + (Demo.On ? ".demo" : "") + suffix;
+            string showEventName = ShowEventName + (Demo.On ? ".demo" : "") + suffix;
             bool first;
-            var mutex = new Mutex(true, Demo.On ? MutexName + ".demo" : MutexName, out first);
+            var mutex = new Mutex(true, mutexName, out first);
             if (!first)
             {
-                try { EventWaitHandle.OpenExisting(ShowEventName).Set(); } catch { }
+                try { EventWaitHandle.OpenExisting(showEventName).Set(); } catch { }
                 return 0;
             }
-            var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
+            var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, showEventName);
 
+            // Leave a trail in the log: a start line, why it closed, and any crash with its stack trace.
+            // A start line with no "closed" line after it means the process was ended from outside.
+            Log.Write("DisplaySwap v" + Version + " started (pid " + Process.GetCurrentProcess().Id + ")");
+            AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+                Log.Write("CRASH: " + e.ExceptionObject + (e.IsTerminating ? " (closing)" : ""));
+            System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (s, e) =>
+                Log.Write("Background error: " + e.Exception);
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            app.DispatcherUnhandledException += (s, e) => Log.Write("CRASH (window): " + e.Exception);
+            app.SessionEnding += (s, e) => Log.Write("Windows is " + (e.ReasonSessionEnding == ReasonSessionEnding.Shutdown ? "shutting down" : "signing out"));
             var ui = new MainUi(Store.Load(), tray && updatedFrom == 0);
             if (updatedFrom > 0) ui.Dispatcher.BeginInvoke(new Action(ui.ShowUpdated));
             var t = new Thread(() => {
@@ -96,8 +110,76 @@ namespace DisplaySwap
             }) { IsBackground = true };
             t.Start();
             app.Run();
+            Log.Write("DisplaySwap closed");
             GC.KeepAlive(mutex);
             return 0;
+        }
+
+        /// <summary>Optional DISPLAYSWAP_INSTANCE suffix for the single-instance mutex (testing aid).</summary>
+        static string InstanceSuffix()
+        {
+            var inst = Environment.GetEnvironmentVariable("DISPLAYSWAP_INSTANCE");
+            return string.IsNullOrEmpty(inst) ? "" : "." + inst;
+        }
+
+        static string JsonEsc(string s)
+        {
+            if (s == null) return "";
+            var sb = new StringBuilder();
+            foreach (char c in s)
+            {
+                if (c == '"' || c == '\\') sb.Append('\\').Append(c);
+                else if (c == '\n') sb.Append("\\n");
+                else if (c == '\r') sb.Append("\\r");
+                else if (c == '\t') sb.Append("\\t");
+                else if (c < ' ') sb.Append("\\u").Append(((int)c).ToString("x4"));
+                else sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        static string HexU4(uint? v) { return v.HasValue ? "\"0x" + v.Value.ToString("X") + "\"" : "null"; }
+
+        /// <summary>--audio-state "endpoint id or name": one JSON line describing the output's audio format state.</summary>
+        static int AudioStateCommandLine(string target)
+        {
+            try
+            {
+                var devs = Audio.PlaybackDevices(true);
+                AudioDevice dev = devs.FirstOrDefault(d => string.Equals(d.Id, target, StringComparison.OrdinalIgnoreCase));
+                if (dev == null) dev = devs.FirstOrDefault(d => string.Equals(d.Name, target, StringComparison.OrdinalIgnoreCase));
+                if (dev == null) dev = devs.FirstOrDefault(d => string.Equals(Audio.BaseName(d.Name), Audio.BaseName(target), StringComparison.OrdinalIgnoreCase));
+                if (dev == null) dev = devs.FirstOrDefault(d => d.Name != null && d.Name.IndexOf(target, StringComparison.OrdinalIgnoreCase) >= 0);
+                if (dev == null) { Console.Error.WriteLine("No audio output matching '" + target + "'."); return 1; }
+                var st = AudioFormat.Read(dev.Id);
+                var layouts = AudioFormat.SupportedLayouts(dev.Id);
+                var avail = AudioFormat.AvailableSpatial(dev.Id);
+                var sb = new StringBuilder();
+                sb.Append("{\"id\":\"").Append(JsonEsc(dev.Id)).Append("\"");
+                sb.Append(",\"name\":\"").Append(JsonEsc(dev.Name)).Append("\"");
+                sb.Append(",\"default\":").Append(dev.IsDefault ? "true" : "false");
+                sb.Append(",\"active\":").Append(dev.Active ? "true" : "false");
+                sb.Append(",\"format\":");
+                if (st.Channels > 0 || st.Rate > 0 || st.FormatMask != 0)
+                    sb.Append("{\"ch\":").Append(st.Channels).Append(",\"rate\":").Append(st.Rate)
+                      .Append(",\"bits\":").Append(st.Bits).Append(",\"mask\":\"0x").Append(st.FormatMask.ToString("X")).Append("\"}");
+                else sb.Append("null");
+                sb.Append(",\"physicalSpeakers\":").Append(HexU4(st.PhysicalSpeakers));
+                sb.Append(",\"fullRange\":").Append(HexU4(st.FullRange));
+                sb.Append(",\"supportedLayouts\":[").Append(string.Join(",", layouts.Select(m => "\"0x" + m.ToString("X") + "\""))).Append("]");
+                sb.Append(",\"spatialSupported\":").Append(st.SpatialSupported ? "true" : "false");
+                sb.Append(",\"spatialActive\":").Append(st.ActiveSpatial == null ? "null" : "\"" + AudioFormat.NormalizeGuid(st.ActiveSpatial) + "\"");
+                sb.Append(",\"availableSpatial\":[");
+                for (int i = 0; i < avail.Count; i++)
+                {
+                    if (i > 0) sb.Append(",");
+                    sb.Append("{\"guid\":\"").Append(JsonEsc(avail[i].Guid)).Append("\",\"name\":\"").Append(JsonEsc(avail[i].Name)).Append("\"}");
+                }
+                sb.Append("]}");
+                Console.WriteLine(sb.ToString());
+                return 0;
+            }
+            catch (Exception e) { Console.Error.WriteLine(e.Message); return 1; }
         }
 
         /// <summary>--apply "Name" [--remember]. With --remember the current setup is saved first so
@@ -114,7 +196,7 @@ namespace DisplaySwap
                 if (existing != null && !Session.IsStranded(existing)) Log.Write("CLI: keeping the setup saved earlier for --restore");
                 else
                 {
-                    try { Store.SaveSnapshot(Switcher.CaptureCurrent("setup before switching")); Log.Write("CLI: saved current setup for --restore"); }
+                    try { Store.SaveSnapshot(Switcher.CaptureCurrent("setup before switching", true)); Log.Write("CLI: saved current setup for --restore"); }
                     catch (Exception e) { Log.Write("CLI: could not save current setup: " + e.Message); }
                 }
             }
@@ -157,7 +239,14 @@ namespace DisplaySwap
         List<LiveDisplay> live = new List<LiveDisplay>();
         List<AudioDevice> audioDevs = new List<AudioDevice>();
         AudioDevice currentAudio;
+        AudioFormatState currentFormatState;
+        readonly Dictionary<string, AudioCaps> capsCache = new Dictionary<string, AudioCaps>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, AudioFormatState> stateCache = new Dictionary<string, AudioFormatState>(StringComparer.OrdinalIgnoreCase);
         ComboBox soundBox; TextBlock soundSub;
+        Border soundCard; Grid soundGrid; TextBlock soundIcon; StackPanel soundLabelStack, channelsPanel, fullRangeRow;
+
+        CheckBox channelToggle, spatialToggle;
+        ComboBox channelBox, fullRangeBox, spatialBox; TextBlock audioConflictText;
         bool busy, reallyExit, suppressEvents;
         DispatcherTimer displayChangeTimer;
         HwndSource hwnd;
@@ -201,6 +290,7 @@ namespace DisplaySwap
 
             win.Closing += (s, e) => {
                 if (!reallyExit && store.Settings.CloseToTray) { e.Cancel = true; win.Hide(); }
+                else Log.Write(reallyExit ? "Exit chosen (tray menu or update)" : "Window closed with the close button");
             };
             win.Closed += (s, e) => ExitApp();
             win.Activated += (s, e) => { if (!busy) RefreshLive(); };
@@ -243,7 +333,7 @@ namespace DisplaySwap
             updateBtn.Click += (s, e) => OverwriteSelected();
             deleteBtn.Click += (s, e) => DeleteSelected();
             shortcutBtn.Click += (s, e) => MakeShortcut();
-            F<Button>("RefreshBtn").Click += (s, e) => { RefreshLive(); SetStatus("Displays re-read.", null); };
+            F<Button>("RefreshBtn").Click += (s, e) => { AudioFormat.RefreshSpatialCache(); capsCache.Clear(); stateCache.Clear(); RefreshLive(); SetStatus("Displays re-read.", null); };
             F<Button>("SettingsBtn").Click += (s, e) => {
                 suppressEvents = true;
                 optStartup.IsChecked = Startup.Enabled; optTray.IsChecked = store.Settings.CloseToTray; optConfirm.IsChecked = store.Settings.ConfirmAfterSwitch; optRefresh.IsChecked = store.Settings.RefreshHdr;
@@ -298,7 +388,62 @@ namespace DisplaySwap
                 var dev = it == null ? null : it.Tag as AudioDevice;
                 if (soundBox.SelectedIndex <= 0) { selected.AudioId = null; selected.AudioName = null; }
                 else if (dev != null) { selected.AudioId = dev.Id; selected.AudioName = dev.Name; }
-                Save(); RenderList(); UpdateSoundSub();
+                Save(); RenderList(); UpdateSoundSub(); UpdateAudioControls();
+            };
+
+            soundCard = F<Border>("SoundCard"); soundGrid = F<Grid>("SoundGrid"); soundIcon = F<TextBlock>("SoundIcon");
+            soundLabelStack = F<StackPanel>("SoundLabelStack"); channelsPanel = F<StackPanel>("ChannelsPanel");
+            fullRangeRow = F<StackPanel>("FullRangeRow");
+            channelToggle = F<CheckBox>("ChannelToggle"); channelBox = F<ComboBox>("ChannelBox");
+            fullRangeBox = F<ComboBox>("FullRangeBox");
+            spatialToggle = F<CheckBox>("SpatialToggle"); spatialBox = F<ComboBox>("SpatialBox");
+            audioConflictText = F<TextBlock>("AudioConflictText");
+            soundCard.SizeChanged += (s, e) => LayoutSoundCard();
+            channelToggle.Click += (s, e) => {
+                if (suppressEvents || selected == null) return;
+                bool on = channelToggle.IsChecked == true;
+                selected.SetChannels = on;
+                if (on && selected.ChannelMask == 0)
+                {
+                    var c = CapsForDevice(SelectedAudioDevice());
+                    selected.ChannelMask = c != null && c.SupportedLayouts.Contains(0x3) ? 0x3u
+                        : c != null && c.SupportedLayouts.Count > 0 ? c.SupportedLayouts[0] : 0x3u;
+                }
+                Save(); RenderList(); UpdateAudioControls();
+            };
+            channelBox.SelectionChanged += (s, e) => {
+                if (suppressEvents || selected == null) return;
+                var it = channelBox.SelectedItem as ComboBoxItem;
+                if (it != null && it.Tag is uint)
+                {
+                    selected.ChannelMask = (uint)it.Tag;
+                    Save(); RenderList(); UpdateAudioControls();
+                }
+            };
+            fullRangeBox.SelectionChanged += (s, e) => {
+                if (suppressEvents || selected == null) return;
+                var it = fullRangeBox.SelectedItem as ComboBoxItem;
+                if (it != null && it.Tag is int)
+                {
+                    AudioFormat.SetFullRangeOption(selected, (int)it.Tag);
+                    Save(); RenderList(); UpdateAudioControls();
+                }
+            };
+            spatialToggle.Click += (s, e) => {
+                if (suppressEvents || selected == null) return;
+                bool on = spatialToggle.IsChecked == true;
+                selected.SetSpatial = on;
+                if (on && string.IsNullOrEmpty(selected.SpatialFormat)) selected.SpatialFormat = AudioFormat.OffGuid;
+                Save(); RenderList(); UpdateAudioControls();
+            };
+            spatialBox.SelectionChanged += (s, e) => {
+                if (suppressEvents || selected == null) return;
+                var it = spatialBox.SelectedItem as ComboBoxItem;
+                if (it != null && it.Tag is string)
+                {
+                    selected.SpatialFormat = (string)it.Tag;
+                    Save(); RenderList(); UpdateAudioControls();
+                }
             };
             hotkeyBox.SelectionChanged += (s, e) => {
                 if (suppressEvents || selected == null) return;
@@ -455,6 +600,9 @@ namespace DisplaySwap
             try { live = Displays.Live(); }
             catch (Exception e) { SetStatus(e.Message, false); return; }
             ReadAudio();
+            try { currentFormatState = currentAudio != null ? AudioFormat.Read(currentAudio.Id) : null; }
+            catch { currentFormatState = null; }
+            if (currentAudio != null && currentAudio.Active) CapsForDevice(currentAudio);   // remembered for when it's off
             SyncHdrSupport();
             var act = live.Where(d => d.Active).OrderBy(d => d.X).ToList();
             currentText.Text = act.Count == 0 ? "No active screens" :
@@ -521,7 +669,7 @@ namespace DisplaySwap
 
         Profile ActiveProfile()
         {
-            return store.Profiles.FirstOrDefault(p => { try { return Switcher.FullyMatches(p, live, currentAudio); } catch { return false; } });
+            return store.Profiles.FirstOrDefault(p => { try { return Switcher.FullyMatches(p, live, currentAudio, currentFormatState); } catch { return false; } });
         }
 
         void Select(Profile p)
@@ -642,6 +790,7 @@ namespace DisplaySwap
             soundBox.SelectedIndex = sel;
             suppressEvents = false;
             UpdateSoundSub();
+            UpdateAudioControls();
         }
 
         void UpdateSoundSub()
@@ -649,6 +798,362 @@ namespace DisplaySwap
             soundSub.Text = string.IsNullOrEmpty(selected.AudioName)
                 ? "Leaves the Windows sound output as it is"
                 : "Set as the Windows default (games, media and calls) when switching";
+        }
+
+        AudioDevice SelectedAudioDevice()
+        {
+            if (selected == null || string.IsNullOrEmpty(selected.AudioName)) return null;
+            var it = soundBox.SelectedItem as ComboBoxItem;
+            var dev = it == null ? null : it.Tag as AudioDevice;
+            if (dev != null) return dev;
+            return new AudioDevice { Id = selected.AudioId, Name = selected.AudioName };
+        }
+
+        ComboBoxItem AudioOption(string text, object tag)
+        {
+            return new ComboBoxItem {
+                Content = text, ContentTemplate = (System.Windows.DataTemplate)win.FindResource("TrimText"),
+                Tag = tag, ToolTip = text
+            };
+        }
+
+        public class ChannelOptionContent
+        {
+            public string Name { get; set; }
+            public ImageSource Diagram { get; set; }
+        }
+
+        Brush ResourceBrush(string key, Brush fallback)
+        {
+            var b = win == null ? null : win.FindResource(key) as Brush;
+            return b ?? fallback;
+        }
+
+        // Speaker layout icon: the room from above, 30x24 units. Screen at the top, you in the middle,
+        // and only the layout's speakers, each turned to face you. The subwoofer is a bigger box with a cone.
+        const double IconLx = 15, IconLy = 13.2;   // where you sit
+
+        ImageSource BuildSpeakerDiagram(uint mask)
+        {
+            Brush accent = ResourceBrush("Accent", AccentBrush);
+            Brush sub = ResourceBrush("Sub", SubBrush);
+            Brush card = ResourceBrush("Card", Brushes.Black);
+            var g = new DrawingGroup();
+            g.Children.Add(new GeometryDrawing { Brush = Brushes.Transparent, Geometry = new RectangleGeometry(new Rect(0, 0, 30, 24)) });
+
+            // Screen.
+            g.Children.Add(new GeometryDrawing { Brush = sub, Geometry = new RectangleGeometry(new Rect(8, 0.4, 14, 1.6), 0.8, 0.8) });
+
+            // You: shoulders, then head.
+            var shoulders = new DrawingGroup { Opacity = 0.55 };
+            shoulders.Children.Add(new GeometryDrawing { Brush = sub, Geometry = new EllipseGeometry(new Point(IconLx, IconLy + 1.9), 4.2, 1.9) });
+            g.Children.Add(shoulders);
+            g.Children.Add(new GeometryDrawing { Brush = sub, Geometry = new EllipseGeometry(new Point(IconLx, IconLy), 2.0, 2.0) });
+
+            Action<uint, double, double> speaker = (bit, x, y) => { if ((mask & bit) != 0) g.Children.Add(IconSpeaker(x, y, accent)); };
+            speaker(0x1, 4.6, 4.8);      // front left
+            speaker(0x2, 25.4, 4.8);     // front right
+            speaker(0x4, 15, 5.0);       // centre
+            speaker(0x40, 9.8, 4.6);     // front left-of-centre
+            speaker(0x80, 20.2, 4.6);    // front right-of-centre
+            speaker(0x200, 2.6, 13.2);   // side left
+            speaker(0x400, 27.4, 13.2);  // side right
+            speaker(0x10, 5.2, 21.0);    // back left
+            speaker(0x20, 24.8, 21.0);   // back right
+            speaker(0x100, 15, 21.6);    // back centre
+            if ((mask & 0x8) != 0)       // subwoofer
+            {
+                g.Children.Add(new GeometryDrawing { Brush = accent, Geometry = new RectangleGeometry(new Rect(21.2 - 2.4, 8.6 - 2.4, 4.8, 4.8), 1.0, 1.0) });
+                g.Children.Add(new GeometryDrawing { Brush = card, Geometry = new EllipseGeometry(new Point(21.2, 8.6), 1.35, 1.35) });
+            }
+
+            g.Freeze();
+            var img = new DrawingImage(g);
+            img.Freeze();
+            return img;
+        }
+
+        // A speaker box seen from above, its front turned towards you.
+        static Drawing IconSpeaker(double x, double y, Brush fill)
+        {
+            double angle = Math.Atan2(IconLy - y, IconLx - x) * 180 / Math.PI - 90;
+            var d = new DrawingGroup();
+            var t = new TransformGroup();
+            t.Children.Add(new RotateTransform(angle));
+            t.Children.Add(new TranslateTransform(x, y));
+            d.Transform = t;
+            d.Children.Add(new GeometryDrawing { Brush = fill, Geometry = new RectangleGeometry(new Rect(-2.3, -1.7, 4.6, 3.4), 0.9, 0.9) });
+            return d;
+        }
+
+        static string ChannelTooltip(uint mask)
+        {
+            string name = AudioFormat.LayoutName(mask);
+            var names = AudioFormat.SpeakerNames(mask);
+            return names.Count == 0 ? name : name + ": " + string.Join(", ", names);
+        }
+
+        ComboBoxItem ChannelOption(string text, uint mask)
+        {
+            var item = new ComboBoxItem {
+                Content = new ChannelOptionContent { Name = text, Diagram = BuildSpeakerDiagram(mask) },
+                ContentTemplate = (System.Windows.DataTemplate)win.FindResource("ChannelOption"),
+                Tag = mask, ToolTip = ChannelTooltip(mask)
+            };
+            System.Windows.Automation.AutomationProperties.SetName(item, text);
+            return item;
+        }
+
+        void SyncAudioOptionTooltips()
+        {
+            foreach (var box in new[] { channelBox, spatialBox, soundBox })
+            {
+                if (box == null) continue;
+                var it = box.SelectedItem as ComboBoxItem;
+                box.ToolTip = it == null ? null : it.ToolTip;
+            }
+        }
+
+        AudioCaps CapsForDevice(AudioDevice dev)
+        {
+            if (dev == null) return null;
+            if (!dev.Active) return KnownCaps(dev);
+            string key = dev.Id ?? "";
+            AudioCaps c;
+            if (capsCache.TryGetValue(key, out c)) return c;
+            try { c = AudioFormat.CapsFor(dev.Id); } catch { c = new AudioCaps(); }
+            capsCache[key] = c;
+            RememberCaps(dev, c);
+            return c;
+        }
+
+        KnownAudioOutput FindKnown(AudioDevice dev)
+        {
+            var list = store.Settings.KnownAudio;
+            if (list == null || dev == null) return null;
+            return list.FirstOrDefault(k => string.Equals(k.Id, dev.Id, StringComparison.OrdinalIgnoreCase))
+                ?? list.FirstOrDefault(k => !string.IsNullOrEmpty(dev.Name) &&
+                       string.Equals(Audio.BaseName(k.Name), Audio.BaseName(dev.Name), StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>What an output that is off now supported the last time it was on (null if never seen on).</summary>
+        AudioCaps KnownCaps(AudioDevice dev)
+        {
+            var k = FindKnown(dev);
+            if (k == null || k.Layouts == null || k.Layouts.Count == 0) return null;
+            var c = new AudioCaps { FromMemory = true };
+            c.SupportedLayouts.AddRange(k.Layouts.Where(m => { var l = AudioFormat.FindLayout(m); return l == null || !l.Hidden; }));
+            if (k.Spatial != null) c.AvailableSpatial.AddRange(k.Spatial);
+            if (!c.AvailableSpatial.Any(m => AudioFormat.NormalizeGuid(m.Guid) == AudioFormat.OffGuid))
+                c.AvailableSpatial.Insert(0, new SpatialMode { Guid = AudioFormat.OffGuid, Name = "Off" });
+            c.SpatialSupported = c.AvailableSpatial.Count > 1;
+            return c;
+        }
+
+        /// <summary>Save what a working output supports, so its options stay editable while it is off.</summary>
+        void RememberCaps(AudioDevice dev, AudioCaps c)
+        {
+            if (Demo.On || dev == null || c == null || c.FromMemory || !string.IsNullOrEmpty(c.LayoutCheckError) || c.SupportedLayouts.Count == 0) return;
+            var layouts = c.SupportedLayouts.ToList();
+            var spatial = c.AvailableSpatial.Select(m => new SpatialMode { Guid = m.Guid, Name = m.Name }).ToList();
+            var k = FindKnown(dev);
+            if (k != null && string.Equals(k.Id, dev.Id, StringComparison.OrdinalIgnoreCase) && k.Name == dev.Name &&
+                k.Layouts != null && k.Layouts.SequenceEqual(layouts) &&
+                k.Spatial != null && k.Spatial.Select(m => m.Guid).SequenceEqual(spatial.Select(m => m.Guid))) return;
+            if (store.Settings.KnownAudio == null) store.Settings.KnownAudio = new List<KnownAudioOutput>();
+            if (k == null) { k = new KnownAudioOutput(); store.Settings.KnownAudio.Add(k); }
+            k.Id = dev.Id; k.Name = dev.Name; k.Layouts = layouts; k.Spatial = spatial;
+            try { store.Save(); } catch { }
+        }
+
+        AudioFormatState StateForDevice(AudioDevice dev)
+        {
+            if (dev == null || !dev.Active) return null;
+            if (currentAudio != null && string.Equals(currentAudio.Id, dev.Id, StringComparison.OrdinalIgnoreCase) && currentFormatState != null)
+                return currentFormatState;
+            string key = dev.Id ?? "";
+            AudioFormatState st;
+            if (stateCache.TryGetValue(key, out st)) return st;
+            try { st = AudioFormat.Read(dev.Id); } catch { st = null; }
+            stateCache[key] = st;
+            return st;
+        }
+
+        uint LayoutForFullRangeUi()
+        {
+            if (selected == null) return 0x3;
+            if (selected.ChannelMask != 0) return selected.ChannelMask;
+            var st = StateForDevice(SelectedAudioDevice());
+            if (st != null && st.Ok && st.FormatMask != 0) return st.FormatMask;
+            return 0x3;
+        }
+
+        void LayoutSoundCard()
+        {
+            if (soundCard == null || soundIcon == null || soundLabelStack == null || channelsPanel == null ||
+                soundBox == null || spatialToggle == null || spatialBox == null || audioConflictText == null) return;
+            bool narrow = soundCard.ActualWidth < 560;
+            if (narrow)
+            {
+                Grid.SetRow(soundIcon, 0); Grid.SetColumn(soundIcon, 0); Grid.SetColumnSpan(soundIcon, 1); Grid.SetRowSpan(soundIcon, 1);
+                Grid.SetRow(soundLabelStack, 0); Grid.SetColumn(soundLabelStack, 1); Grid.SetColumnSpan(soundLabelStack, 3);
+                Grid.SetRow(channelsPanel, 1); Grid.SetColumn(channelsPanel, 1); Grid.SetColumnSpan(channelsPanel, 3);
+                channelsPanel.Margin = new Thickness(0, 8, 0, 0); channelsPanel.Width = 176; channelsPanel.HorizontalAlignment = HorizontalAlignment.Left;
+                Grid.SetRow(soundBox, 2); Grid.SetColumn(soundBox, 1); Grid.SetColumnSpan(soundBox, 3);
+                soundBox.Width = 300; soundBox.HorizontalAlignment = HorizontalAlignment.Left; soundBox.Margin = new Thickness(0, 8, 0, 0);
+                Grid.SetRow(spatialToggle, 3); Grid.SetColumn(spatialToggle, 1); Grid.SetColumnSpan(spatialToggle, 3);
+                spatialToggle.VerticalAlignment = VerticalAlignment.Center; spatialToggle.Margin = new Thickness(0, 8, 0, 0);
+                Grid.SetRow(spatialBox, 4); Grid.SetColumn(spatialBox, 1); Grid.SetColumnSpan(spatialBox, 3);
+                spatialBox.Width = 230; spatialBox.HorizontalAlignment = HorizontalAlignment.Left; spatialBox.VerticalAlignment = VerticalAlignment.Center;
+                spatialBox.Margin = new Thickness(0, 4, 0, 0);
+                Grid.SetRow(audioConflictText, 5); Grid.SetColumn(audioConflictText, 0); Grid.SetColumnSpan(audioConflictText, 4);
+            }
+            else
+            {
+                Grid.SetRow(soundIcon, 0); Grid.SetColumn(soundIcon, 0); Grid.SetColumnSpan(soundIcon, 1); Grid.SetRowSpan(soundIcon, 3);
+                Grid.SetRow(soundLabelStack, 0); Grid.SetColumn(soundLabelStack, 1); Grid.SetColumnSpan(soundLabelStack, 1);
+                Grid.SetRow(channelsPanel, 0); Grid.SetColumn(channelsPanel, 2); Grid.SetColumnSpan(channelsPanel, 1);
+                channelsPanel.Margin = new Thickness(6, 0, 0, 0); channelsPanel.Width = 176; channelsPanel.HorizontalAlignment = HorizontalAlignment.Left;
+                Grid.SetRow(soundBox, 0); Grid.SetColumn(soundBox, 3); Grid.SetColumnSpan(soundBox, 1);
+                soundBox.Width = 250; soundBox.HorizontalAlignment = HorizontalAlignment.Right; soundBox.Margin = new Thickness(6, 0, 0, 0);
+                Grid.SetRow(spatialToggle, 1); Grid.SetColumn(spatialToggle, 0); Grid.SetColumnSpan(spatialToggle, 2);
+                spatialToggle.VerticalAlignment = VerticalAlignment.Center; spatialToggle.HorizontalAlignment = HorizontalAlignment.Left; spatialToggle.Margin = new Thickness(0, 3, 0, 0);
+                Grid.SetRow(spatialBox, 1); Grid.SetColumn(spatialBox, 2); Grid.SetColumnSpan(spatialBox, 2);
+                spatialBox.Width = 230; spatialBox.HorizontalAlignment = HorizontalAlignment.Left; spatialBox.VerticalAlignment = VerticalAlignment.Center;
+                spatialBox.Margin = new Thickness(6, 3, 0, 0);
+                Grid.SetRow(audioConflictText, 2); Grid.SetColumn(audioConflictText, 0); Grid.SetColumnSpan(audioConflictText, 4);
+            }
+        }
+
+        void UpdateAudioControls()
+        {
+            if (selected == null || soundBox == null || channelToggle == null) return;
+            suppressEvents = true;
+            try
+            {
+                var dev = SelectedAudioDevice();
+                bool hasOutput = !string.IsNullOrEmpty(selected.AudioName);
+                var caps = CapsForDevice(dev);
+                uint savedLayout = selected.ChannelMask;
+                string savedSpatial = AudioFormat.NormalizeGuid(selected.SpatialFormat) ?? AudioFormat.OffGuid;
+
+                channelToggle.IsChecked = selected.SetChannels;
+                spatialToggle.IsChecked = selected.SetSpatial;
+                channelToggle.IsEnabled = hasOutput;
+                spatialToggle.IsEnabled = hasOutput;
+
+                // Layout dropdown.
+                channelBox.Items.Clear();
+                if (hasOutput)
+                {
+                    if (caps != null)
+                    {
+                        foreach (uint m in caps.SupportedLayouts)
+                            channelBox.Items.Add(ChannelOption(AudioFormat.LayoutName(m), m));
+                        if (savedLayout != 0 && !caps.SupportedLayouts.Contains(savedLayout))
+                            channelBox.Items.Add(ChannelOption(AudioFormat.LayoutName(savedLayout) + " — unavailable", savedLayout));
+                        if (channelBox.Items.Count == 0)
+                            channelBox.Items.Add(ChannelOption(AudioFormat.LayoutName(savedLayout == 0 ? 0x3u : savedLayout) + " — unavailable", savedLayout == 0 ? 0x3u : savedLayout));
+                    }
+                    else
+                    {
+                        uint show = savedLayout == 0 ? 0x3u : savedLayout;
+                        channelBox.Items.Add(ChannelOption(AudioFormat.LayoutName(show) + " (turn this output on once to see its options)", show));
+                    }
+                    int sel = 0;
+                    for (int i = 0; i < channelBox.Items.Count; i++)
+                    {
+                        var ci = channelBox.Items[i] as ComboBoxItem;
+                        if (ci != null && ci.Tag is uint && (uint)ci.Tag == savedLayout) { sel = i; break; }
+                    }
+                    channelBox.SelectedIndex = sel;
+                    channelBox.IsEnabled = caps != null && selected.SetChannels;
+                }
+                else
+                {
+                    uint show = savedLayout == 0 ? 0x3u : savedLayout;
+                    channelBox.Items.Add(ChannelOption(AudioFormat.LayoutName(show) + " (no sound output)", show));
+                    channelBox.SelectedIndex = 0;
+                    channelBox.IsEnabled = false;
+                }
+                channelBox.Visibility = selected.SetChannels ? Visibility.Visible : Visibility.Collapsed;
+                fullRangeRow.Visibility = selected.SetChannels ? Visibility.Visible : Visibility.Collapsed;
+
+                // Full-range speakers dropdown: Keep, None, then "All speakers" (no surround) or "Front only" + "All (front and surround)".
+                uint layoutForFr = LayoutForFullRangeUi();
+                fullRangeBox.Items.Clear();
+                fullRangeBox.Items.Add(new ComboBoxItem { Content = "Keep Windows setting", Tag = AudioFormat.FullRangeKeep });
+                fullRangeBox.Items.Add(new ComboBoxItem { Content = "None", Tag = AudioFormat.FullRangeNone });
+                // Windows only offers full-range for front and surround speakers, so without surround "front" is all of them.
+                bool frHasSurround = AudioFormat.HasSurroundFullRange(layoutForFr);
+                fullRangeBox.Items.Add(new ComboBoxItem { Content = frHasSurround ? "Front only" : "All speakers", Tag = AudioFormat.FullRangeFrontOnly });
+                if (frHasSurround)
+                    fullRangeBox.Items.Add(new ComboBoxItem { Content = "All (front and surround)", Tag = AudioFormat.FullRangeFrontAndSurround });
+                int frOption = AudioFormat.FullRangeOption(selected, layoutForFr);
+                int frIndex = 0;
+                for (int i = 0; i < fullRangeBox.Items.Count; i++)
+                {
+                    var fi = fullRangeBox.Items[i] as ComboBoxItem;
+                    if (fi != null && fi.Tag is int && (int)fi.Tag == frOption) { frIndex = i; break; }
+                }
+                fullRangeBox.SelectedIndex = frIndex;
+                fullRangeBox.IsEnabled = hasOutput && selected.SetChannels;
+
+                // Spatial audio dropdown.
+                spatialBox.Items.Clear();
+                if (hasOutput)
+                {
+                    if (caps != null)
+                    {
+                        foreach (var m in caps.AvailableSpatial)
+                        {
+                            string g = AudioFormat.NormalizeGuid(m.Guid) ?? m.Guid;
+                            if (spatialBox.Items.Cast<ComboBoxItem>().Any(x => (string)x.Tag == g)) continue;
+                            spatialBox.Items.Add(AudioOption(g == AudioFormat.OffGuid ? "Off" : m.Name, g));
+                        }
+                        if (!spatialBox.Items.Cast<ComboBoxItem>().Any(x => (string)x.Tag == AudioFormat.OffGuid))
+                            spatialBox.Items.Insert(0, AudioOption("Off", AudioFormat.OffGuid));
+                        if (savedSpatial != AudioFormat.OffGuid && !spatialBox.Items.Cast<ComboBoxItem>().Any(x => (string)x.Tag == savedSpatial))
+                            spatialBox.Items.Add(AudioOption(AudioFormat.SpatialName(savedSpatial) + " — unavailable", savedSpatial));
+                    }
+                    else
+                    {
+                        string name = savedSpatial == AudioFormat.OffGuid ? "Off" : AudioFormat.SpatialName(savedSpatial);
+                        spatialBox.Items.Add(AudioOption(name + " (turn this output on once to see its options)", savedSpatial));
+                    }
+                    int selS = 0;
+                    for (int i = 0; i < spatialBox.Items.Count; i++)
+                    {
+                        var ci = spatialBox.Items[i] as ComboBoxItem;
+                        if (ci != null && (string)ci.Tag == savedSpatial) { selS = i; break; }
+                    }
+                    spatialBox.SelectedIndex = selS;
+                    spatialBox.IsEnabled = caps != null && selected.SetSpatial;
+                }
+                else
+                {
+                    string name = savedSpatial == AudioFormat.OffGuid ? "Off" : AudioFormat.SpatialName(savedSpatial);
+                    spatialBox.Items.Add(AudioOption(name + " (no sound output)", savedSpatial));
+                    spatialBox.SelectedIndex = 0;
+                    spatialBox.IsEnabled = false;
+                }
+                spatialBox.Visibility = selected.SetSpatial ? Visibility.Visible : Visibility.Collapsed;
+
+                // Live conflict (same preflight as rule B).
+                string conflict = null;
+                if (selected.SetChannels && selected.SetSpatial && hasOutput)
+                {
+                    string sg = AudioFormat.EffectiveSpatial(selected);
+                    uint imposed = AudioFormat.ImposedMask(sg);
+                    if (sg != AudioFormat.OffGuid && imposed != 0 && selected.ChannelMask != 0 && selected.ChannelMask != imposed)
+                        conflict = AudioFormat.ConflictMessage(selected.ChannelMask, sg, imposed);
+                }
+                audioConflictText.Text = conflict ?? "";
+                audioConflictText.Visibility = conflict == null ? Visibility.Collapsed : Visibility.Visible;
+                SyncAudioOptionTooltips();
+                LayoutSoundCard();
+            }
+            finally { suppressEvents = false; }
         }
 
         void PreviewSized(object sender, SizeChangedEventArgs e)
@@ -937,7 +1442,7 @@ namespace DisplaySwap
             RenderList(); RenderDetail();
             SetStatus("Switching to '" + p.Name + "'...", null);
             Profile previous = null;
-            try { previous = Switcher.CaptureCurrent("(previous setup)"); } catch { }
+            try { previous = Switcher.CaptureCurrent("(previous setup)", true); } catch { }
             bool confirm = store.Settings.ConfirmAfterSwitch && previous != null;
             var settings = store.Settings;
             var th = new Thread(() => {
@@ -978,7 +1483,7 @@ namespace DisplaySwap
             if (s.SavedAt == strandedPromptedFor) return;
             strandedPromptedFor = s.SavedAt;
             try {
-                if (Switcher.FullyMatches(s.Setup, Displays.Live(), currentAudio))
+                if (Switcher.FullyMatches(s.Setup, Displays.Live(), currentAudio, currentFormatState))
                 { Store.DeleteSnapshot(); Log.Write("Stranded session: already back on the saved setup, cleared it"); return; }
             } catch { }
             var who = string.IsNullOrEmpty(s.OwnerName) ? "the launcher" : s.OwnerName.StartsWith("Playnite", StringComparison.OrdinalIgnoreCase) ? "Playnite" : s.OwnerName;

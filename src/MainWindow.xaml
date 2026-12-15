@@ -12,6 +12,19 @@
     <SolidColorBrush x:Key="Accent" Color="#5B8CFF"/>
     <SolidColorBrush x:Key="Hdr" Color="#F5B942"/>
     <FontFamily x:Key="Icons">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
+    <DataTemplate x:Key="TrimText">
+      <TextBlock Text="{Binding}" TextTrimming="CharacterEllipsis"/>
+    </DataTemplate>
+    <DataTemplate x:Key="ChannelOption">
+      <Grid>
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="Auto"/>
+          <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+        <Image Source="{Binding Diagram}" Width="30" Height="24" VerticalAlignment="Center"/>
+        <TextBlock Grid.Column="1" Text="{Binding Name}" TextTrimming="CharacterEllipsis" Margin="8,0,0,0" VerticalAlignment="Center"/>
+      </Grid>
+    </DataTemplate>
 
     <Style x:Key="Btn" TargetType="Button">
       <Setter Property="Foreground" Value="#E8EAF0"/>
@@ -107,8 +120,8 @@
             <Grid>
               <ToggleButton Template="{StaticResource ComboToggle}" Focusable="False"
                             IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"/>
-              <ContentPresenter Content="{TemplateBinding SelectionBoxItem}" IsHitTestVisible="False"
-                                Margin="11,0,28,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+              <ContentPresenter Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}" IsHitTestVisible="False"
+                                Margin="11,0,28,0" VerticalAlignment="Center" HorizontalAlignment="Stretch"/>
               <Popup x:Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
                 <Border Background="#20242C" BorderBrush="#343A46" BorderThickness="1" CornerRadius="7" Margin="0,4,0,0"
                         MinWidth="{TemplateBinding ActualWidth}" MaxHeight="320" Padding="4">
@@ -303,19 +316,40 @@
                 <TextBlock Text="SCREENS" Foreground="{StaticResource Sub}" FontSize="11" FontWeight="SemiBold" Margin="2,20,0,10"/>
                 <StackPanel x:Name="DisplayRows"/>
                 <TextBlock Text="SOUND" Foreground="{StaticResource Sub}" FontSize="11" FontWeight="SemiBold" Margin="2,12,0,10"/>
-                <Border Background="#1F232B" CornerRadius="10" Padding="16,10,14,10" Margin="0,0,0,0">
-                  <Grid>
+                <Border x:Name="SoundCard" Background="#1F232B" CornerRadius="10" Padding="16,4,14,4" Margin="0,0,0,0">
+                  <Grid x:Name="SoundGrid">
                     <Grid.ColumnDefinitions>
                       <ColumnDefinition Width="Auto"/>
                       <ColumnDefinition Width="*"/>
                       <ColumnDefinition Width="Auto"/>
+                      <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <TextBlock Text="&#xE767;" FontFamily="{StaticResource Icons}" FontSize="20" Foreground="{StaticResource Sub}" VerticalAlignment="Center" Margin="0,0,14,0"/>
-                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <Grid.RowDefinitions>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock x:Name="SoundIcon" Text="&#xE767;" FontFamily="{StaticResource Icons}" FontSize="20" Foreground="{StaticResource Sub}" VerticalAlignment="Top" Margin="0,6,14,0"/>
+                    <StackPanel x:Name="SoundLabelStack" Grid.Column="1" VerticalAlignment="Top" Margin="0,2,4,0">
                       <TextBlock Text="Sound output" FontSize="14" FontWeight="SemiBold"/>
-                      <TextBlock x:Name="SoundSub" Text="Becomes the Windows default when switching" Foreground="{StaticResource Sub}" FontSize="12" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                      <TextBlock x:Name="SoundSub" Text="Becomes the Windows default when switching" Foreground="{StaticResource Sub}" FontSize="11.5" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
                     </StackPanel>
-                    <ComboBox Grid.Column="2" x:Name="SoundBox" Width="360" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                    <StackPanel x:Name="ChannelsPanel" Grid.Column="2" VerticalAlignment="Center" Width="176" Margin="6,0,0,0">
+                      <CheckBox x:Name="ChannelToggle" Content="Set audio channels" FontSize="12" Margin="0,0,0,3"/>
+                      <ComboBox x:Name="ChannelBox" Width="176" HorizontalAlignment="Left"/>
+                      <StackPanel x:Name="FullRangeRow" Margin="0,4,0,0">
+                        <TextBlock Text="Full-range speakers" Foreground="{StaticResource Sub}" FontSize="11" Margin="2,0,0,2"/>
+                        <ComboBox x:Name="FullRangeBox" Width="176" HorizontalAlignment="Left"
+                                  ToolTip="Which speakers can play deep bass on their own. Keep Windows setting leaves what you set in Windows Speaker Setup."/>
+                      </StackPanel>
+                    </StackPanel>
+                    <ComboBox Grid.Column="3" x:Name="SoundBox" Width="250" VerticalAlignment="Top" Margin="8,0,0,0"/>
+                    <CheckBox x:Name="SpatialToggle" Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" Content="Set spatial audio" FontSize="12" VerticalAlignment="Center" Margin="0,3,0,0"/>
+                    <ComboBox x:Name="SpatialBox" Grid.Row="1" Grid.Column="2" Grid.ColumnSpan="2" Width="230" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="6,3,0,0"/>
+                    <TextBlock x:Name="AudioConflictText" Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="4" TextWrapping="Wrap" Foreground="{StaticResource Hdr}" FontSize="11.5" Margin="0,6,0,0" Visibility="Collapsed"/>
                   </Grid>
                 </Border>
                 <Grid Margin="0,16,0,2">

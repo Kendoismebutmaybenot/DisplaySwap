@@ -31,7 +31,7 @@ colour profile for every screen and changes the sound output, which Windows norm
   </tr>
   <tr>
     <td width="50%"><img src="docs/images/settings.png" alt="Settings"><br><sub><b>Settings:</b> start with Windows, safety net, TV power and updates</sub></td>
-    <td width="50%"><img src="docs/images/sound.png" alt="Sound output"><br><sub><b>Sound output</b> per profile, including TV audio that only exists while the TV is on</sub></td>
+    <td width="50%"><img src="docs/images/sound.png" alt="Sound output"><br><sub><b>Sound</b> per profile: output, audio channels, full-range speakers and spatial audio</sub></td>
   </tr>
 </table>
 
@@ -50,6 +50,13 @@ colour profile for every screen and changes the sound output, which Windows norm
   set on the right monitor even when screens take turns on the same graphics card output.
 - **Sound output per profile.** For example the TV's speakers for *TV only* and your headphones at the
   desk. TV audio is found by name, because Windows re-creates HDMI audio devices with new IDs.
+- **Audio channels and spatial audio per profile (optional).** A profile can also set the speaker layout
+  (Stereo, 3.1, Quadraphonic, 4.0, 5.1, 7.1, with an icon of where each speaker goes), which speakers are
+  full-range, and spatial audio (Windows Sonic, Dolby Atmos, DTS:X). Only the layouts and modes the output
+  supports are listed. They stay editable while that output is off (for example the TV's screen is off).
+  If a spatial mode can't stay on with the chosen layout, it is turned off so the profile still switches.
+  After a change DisplaySwap plays about two seconds of near-silence, so receivers and TVs pick up the new
+  layout straight away instead of on the next sound.
 - **Tray menu and hotkeys.** Switch from the tray, or with a hotkey: pick a preset (Ctrl+Alt+1–9, Ctrl+Alt+F1–F12) or press your own combo.
 - **Desktop shortcuts.** One click makes a shortcut that switches to a profile (handy in Steam).
 - **Playnite extension.** Right-click a game → *Monitor profile* → pick a profile. DisplaySwap switches
@@ -76,6 +83,8 @@ colour profile for every screen and changes the sound output, which Windows norm
 3. Set your screens up in Windows (Win+P or *Settings → Display*), with HDR the way you want it, then
    click **Save current setup**. Repeat for each setup.
 4. For each profile, pick the refresh rate, HDR mode, HDR colour profile and sound output you want.
+   Tick *Set audio channels* or *Set spatial audio* too if the profile should change those; left
+   unticked, DisplaySwap leaves them as Windows has them.
 
 Requirements: Windows 10 (version 2004 or later) or Windows 11, 64-bit. The .NET Framework 4.8
 it needs is already part of Windows.
@@ -89,6 +98,7 @@ it needs is already part of Windows.
 
 The choice is stored as a Playnite tag such as `DisplaySwap: TV only`, so you can filter your library
 by it. A progress window shows while the screens switch, and the game starts once they are ready.
+When the game closes, the screens, sound output, audio channels and spatial audio go back to how they were.
 
 ## TV power
 
@@ -154,7 +164,12 @@ it. *Start with Windows* adds an entry under `HKCU\...\CurrentVersion\Run`.
 - TV power is tested with LG webOS TVs. Samsung, Sony and Roku support is written against their
   published or community-documented protocols but hasn't been tested on real TVs yet. Reports welcome.
 - Setting the default sound device uses Windows' undocumented `IPolicyConfig` interface (the same one
-  SoundSwitch and EarTrumpet use). It has been stable for years but isn't official.
+  SoundSwitch and EarTrumpet use). It has been stable for years but isn't official. Audio channels and
+  full-range speakers go through the same interface; every change is read back and undone if Windows
+  doesn't take it.
+- Spatial audio modes other than Windows Sonic need their app installed (Dolby Access for Dolby Atmos,
+  DTS Sound Unbound for DTS:X). Dolby Atmos for Home Theater always uses 7.1 and Windows Sonic stereo,
+  so a profile can't combine those modes with another layout.
 - The app isn't code-signed, so SmartScreen and some antivirus tools may warn about it.
 
 ## Building from source

@@ -634,6 +634,12 @@ namespace DisplaySwap
         public string Hotkey;     // "", "Ctrl+Alt+1" ...
         public string AudioId;    // default playback device to set; empty = don't change
         public string AudioName;  // matched by name too, since HDMI audio endpoint ids change
+        public bool SetChannels;      // false = leave the Windows speaker layout alone (default for new and old profiles)
+        public uint ChannelMask;      // e.g. 0x3 stereo, 0x3F 5.1 back, 0x60F 5.1 side, 0x63F 7.1; kept even if unavailable
+        public bool SetFullRange;     // false = "Keep Windows setting"
+        public uint FullRangeMask;    // chosen full-range speakers (front 0x3 and/or the layout's surround bits)
+        public bool SetSpatial;       // false = leave spatial sound alone
+        public string SpatialFormat;  // subtype GUID "{...}"; Off = "{00000000-0000-0000-0000-000000000000}"
         public Layout Layout;
         public List<DisplaySetting> Displays;
     }
