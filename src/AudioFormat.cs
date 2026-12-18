@@ -85,6 +85,7 @@ namespace DisplaySwap
         public uint Mask;            // format / restore layout mask
         public uint? Physical;       // masks step
         public uint? FullRange;      // masks step
+        public bool IfChanged;       // format step: re-read first and only write when the format differs
     }
 
     public class AudioPlan
@@ -420,8 +421,10 @@ namespace DisplaySwap
                     plan.SpatialGuid = OffGuid;
                     if (wantFr) { plan.EffectiveFullRange = true; plan.FullRangeGroupMask = GroupMask(L); F = NormalizeFullRange(p.FullRangeMask, L); plan.FullRangeTarget = F; }
                     if (curSpatial != OffGuid) plan.Steps.Add(new AudioStep { Kind = "spatial", Spatial = OffGuid });
-                    bool needFormat = curFmt != L;
-                    if (needFormat) plan.Steps.Add(new AudioStep { Kind = "format", Mask = L });
+                    // Turning a mode off can drop the output back to Windows' default format (2ch 48 kHz on HDMI),
+                    // so after it the layout is checked again even when the mode had it set already.
+                    bool needFormat = curFmt != L || curSpatial != OffGuid;
+                    if (needFormat) plan.Steps.Add(new AudioStep { Kind = "format", Mask = L, IfChanged = curFmt == L });
                     bool physDiff = !(curPhys.HasValue && curPhys.Value == L);
                     bool fullDiff = wantFr && !FullRangeMatches(curFull, plan.FullRangeGroupMask, F);
                     if (needFormat || physDiff || fullDiff)
@@ -693,6 +696,12 @@ namespace DisplaySwap
                 }
                 else if (step.Kind == "format")
                 {
+                    if (step.IfChanged)
+                    {
+                        backend.Wait(300);   // let the previous change land before reading
+                        cur = backend.Read(deviceId) ?? cur;
+                        if (cur.FormatMask == step.Mask) continue;
+                    }
                     L("Audio channels -> " + LayoutName(step.Mask));
                     wrote = true;
                     int hr = backend.WriteFormat(deviceId, step.Mask, cur);

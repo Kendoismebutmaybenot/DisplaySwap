@@ -13,6 +13,7 @@ namespace DisplaySwap
         public AudioCaps Options = MakeCaps();
         public readonly List<string> Calls = new List<string>();
         public bool FormatResetsFullRangeToLayout = true;
+        public bool SpatialOffResetsFormat;
         public bool FailSpatial;
         public string FailSpatialFor;
         public string SpatialFailureStatus = "LicenseNotValidForAudioEndpoint";
@@ -44,7 +45,14 @@ namespace DisplaySwap
         {
             Calls.Add("spatial:" + subtype);
             if (FailSpatial || (FailSpatialFor != null && subtype == FailSpatialFor)) return new SpatialWriteResult { Succeeded = false, Status = SpatialFailureStatus };
+            bool wasOn = (AudioFormat.NormalizeGuid(State.ActiveSpatial) ?? AudioFormat.OffGuid) != AudioFormat.OffGuid;
             State.ActiveSpatial = subtype;
+            if (subtype == AudioFormat.OffGuid && wasOn && SpatialOffResetsFormat)
+            {
+                // What an HDMI TV did on hardware: turning Atmos off drops the output to 2ch 48 kHz.
+                State.FormatMask = 0x3; State.Channels = 2; State.Rate = 48000; State.Bits = 16; State.ValidBits = 16;
+                State.FormatBlob = AudioFormat.BuildWfx(0x3u, 48000, 16, 16);
+            }
             if (subtype != AudioFormat.OffGuid)
             {
                 uint imposed = AudioFormat.ImposedMask(subtype);
@@ -575,6 +583,49 @@ namespace DisplaySwap
                 Eq(be.State.FormatMask, 0x60Fu, "rule A final format 0x60F");
                 Eq(be.State.PhysicalSpeakers, 0x60Fu, "rule A final PhysicalSpeakers 0x60F");
                 Eq(be.State.FullRange, 0xFu, "rule A final full-range 0xF (front group set, centre/LFE 0x4/0x8 kept)");
+            }
+
+            // Rule A from Atmos HT already at 7.1, only spatial differs (the TV only profile with spatial Off).
+            // Turning Atmos off drops the TV to 2ch, so the layout has to be set again afterwards.
+            {
+                var p = Prof(true, 0x63F, true, 0x633, true, Off);
+                var be = new SimBackend { State = St(0x63F, 0x63F, 0x63F, AtmosHT, 192000), SpatialOffResetsFormat = true };
+                var r = Run(p, be);
+                Eq(r.Plan.Rule, 'A', "atmos off at 7.1: rule A");
+                Check(r.Ok, "atmos off at 7.1: succeeds");
+                Check(!r.RolledBack, "atmos off at 7.1: no rollback");
+                Eq(be.Calls[0], "spatial:" + Off, "atmos off at 7.1: spatial Off first");
+                Eq(be.Calls[1], "format:0x63F", "atmos off at 7.1: 7.1 set again after Windows dropped to stereo");
+                Eq(be.State.ActiveSpatial, Off, "atmos off at 7.1: final spatial Off");
+                Eq(be.State.FormatMask, 0x63Fu, "atmos off at 7.1: final format 7.1");
+                Check(AudioWake.Needed(r), "atmos off at 7.1: wake sound plays");
+            }
+            // Same, but Windows keeps 7.1 when the mode goes off: no format write.
+            {
+                var p = Prof(true, 0x63F, true, 0x633, true, Off);
+                var be = new SimBackend { State = St(0x63F, 0x63F, 0x63F, AtmosHT) };
+                var r = Run(p, be);
+                Check(r.Ok, "atmos off, format kept: succeeds");
+                Check(!be.Calls.Any(c => c.StartsWith("format:")), "atmos off, format kept: no format write");
+                Eq(be.State.ActiveSpatial, Off, "atmos off, format kept: final spatial Off");
+            }
+            // Channels only (spatial unticked), Atmos on at 7.1, PhysicalSpeakers differ -> Atmos stays, speakers fixed.
+            {
+                var p = Prof(true, 0x63F, false, 0, false, null);
+                var be = new SimBackend { State = St(0x63F, 0x3, 0x3, AtmosHT), SpatialOffResetsFormat = true };
+                var r = Run(p, be);
+                Check(r.Ok, "unticked spatial at 7.1: succeeds");
+                Eq(be.State.ActiveSpatial, AtmosHT, "unticked spatial at 7.1: Atmos left on");
+                Eq(be.State.PhysicalSpeakers, 0x63Fu, "unticked spatial at 7.1: speakers 7.1");
+            }
+            // Channels only to 5.1 while Atmos HT is on -> forced off, then 5.1 even though Windows dropped to stereo.
+            {
+                var p = Prof(true, 0x60F, false, 0, false, null);
+                var be = new SimBackend { State = St(0x63F, 0x63F, 0x63F, AtmosHT, 192000), SpatialOffResetsFormat = true };
+                var r = Run(p, be);
+                Check(r.Ok, "forced off to 5.1: succeeds");
+                Eq(be.State.ActiveSpatial, Off, "forced off to 5.1: spatial Off");
+                Eq(be.State.FormatMask, 0x60Fu, "forced off to 5.1: format 5.1");
             }
 
             // Rule B: both enabled, spatial mode, matching layout (7.1 + Atmos HT).
