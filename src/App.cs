@@ -23,14 +23,14 @@ using SD = System.Drawing;
 [assembly: AssemblyTitle("DisplaySwap")]
 [assembly: AssemblyProduct("DisplaySwap")]
 [assembly: AssemblyDescription("Switch between saved monitor/TV setups, with HDR, colour profiles and sound")]
-[assembly: AssemblyVersion("1.4.1.0")]
-[assembly: AssemblyFileVersion("1.4.1.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyFileVersion("1.5.0.0")]
 
 namespace DisplaySwap
 {
     public static class Program
     {
-        public const string Version = "1.4.1";
+        public const string Version = "1.5.0";
 
         /// <summary>Remember where DisplaySwap.exe lives (HKCU\Software\DisplaySwap\ExePath) so the Playnite
         /// extension can find it wherever the user unzipped it.</summary>
@@ -252,10 +252,10 @@ namespace DisplaySwap
         HwndSource hwnd;
         readonly Dictionary<int, Profile> hotkeyIds = new Dictionary<int, Profile>();
 
-        static readonly Brush SubBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x94, 0x9B, 0xA8)));
-        static readonly Brush AccentBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x5B, 0x8C, 0xFF)));
-        static readonly Brush HdrBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xF5, 0xB9, 0x42)));
-        static readonly Brush GoodBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x3D, 0xD6, 0x8C)));
+        static readonly Brush SubBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xA3, 0xAA, 0xB3)));
+        static readonly Brush AccentBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xA9, 0xD4, 0xFB)));
+        static readonly Brush HdrBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xEB, 0xC6, 0x8A)));
+        static readonly Brush GoodBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xA8, 0xC8, 0xB7)));
         static readonly Brush BadBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xFF, 0x6B, 0x6B)));
         static Brush LineBrush { get { return Theme.Brush("2C313B"); } }
         static readonly Brush TextBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xE8, 0xEA, 0xF0)));
@@ -270,6 +270,7 @@ namespace DisplaySwap
             using (var r = new StreamReader(s))
                 win = (Window)XamlReader.Parse(Theme.Prepare(r.ReadToEnd()));
             win.Icon = IconMaker.WpfIcon();
+            F<Image>("BrandMark").Source = IconMaker.BrandImage();
             Bind();
             BuildTray();
 
@@ -679,63 +680,116 @@ namespace DisplaySwap
             RenderDetail();
         }
 
-        // ---------------- profile list ----------------
+        // The rail and the editor both read the saved profile. Highlighting an item only selects it;
+        // Active belongs to the profile that matches Windows, not the last item the user clicked.
+        static readonly FontFamily OSDMono = new FontFamily("Consolas");
+
+        static TextBlock Caption(string label, Brush brush, double size)
+        {
+            return new TextBlock { Text = label, Foreground = brush, FontSize = size,
+                VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        }
+
+        string ProfileReadout(Profile p)
+        {
+            if (p == null) return "";
+            var screens = p.Displays;
+            int n = screens == null ? 0 : screens.Count;
+            var bits = new List<string> { n + (n == 1 ? " display" : " displays") };
+            var primary = screens == null ? null : screens.FirstOrDefault(d => d.X == 0 && d.Y == 0);
+            if (primary == null && n == 1) primary = screens[0];
+            if (primary != null)
+            {
+                string res = primary.Width == 3840 && primary.Height == 2160 ? "4K"
+                    : primary.Width == 7680 && primary.Height == 4320 ? "8K"
+                    : primary.Width > 0 && primary.Height > 0 ? primary.Width + "\u00D7" + primary.Height : "";
+                int hz = ShownRate(primary, live.FirstOrDefault(d => Switcher.Same(d.DevicePath, primary.DevicePath)));
+                var spec = new List<string>();
+                if (res.Length > 0) spec.Add(res);
+                if (hz > 0) spec.Add(hz + " Hz");
+                if (primary.HdrSupported && primary.Hdr == "on") spec.Add("HDR");
+                else if (primary.HdrSupported && primary.Hdr == "off") spec.Add("HDR off");
+                if (spec.Count > 0) bits.Add((n > 1 ? "Main: " : "") + string.Join(" \u00B7 ", spec));
+            }
+            if (!string.IsNullOrWhiteSpace(p.AudioName)) bits.Add(ShortAudio(p.AudioName));
+            return string.Join("   /   ", bits);
+        }
+
         void RenderList()
         {
+            var oldFocus = profileList.IsKeyboardFocusWithin ? Keyboard.FocusedElement as Button : null;
+            string focusId = oldFocus == null ? null : System.Windows.Automation.AutomationProperties.GetAutomationId(oldFocus);
+            var focusProfile = oldFocus == null ? null : oldFocus.Tag as Profile;
             profileList.Children.Clear();
             var active = ActiveProfile();
+            F<TextBlock>("ProfileCount").Text = store.Profiles.Count.ToString("00");
+            newBtn.Style = (Style)win.FindResource(store.Profiles.Count == 0 ? "AccentBtn" : "Btn");
+            if (selected != null)
+            {
+                F<TextBlock>("DetailIndex").Text = "PROFILE  /  " + (store.Profiles.IndexOf(selected) + 1).ToString("00");
+                F<TextBlock>("DetailActive").Visibility = active == selected ? Visibility.Visible : Visibility.Collapsed;
+                detailSub.Text = ProfileReadout(selected);
+            }
+            int ordinal = 0;
+            Button focusTarget = null;
             foreach (var p in store.Profiles)
             {
                 var prof = p;
-                bool isSel = p == selected;
-                var card = new Border {
-                    CornerRadius = new CornerRadius(12), Padding = new Thickness(14, 12, 12, 12), Margin = new Thickness(0, 0, 0, 8),
-                    BorderThickness = new Thickness(1.5),
-                    BorderBrush = isSel ? AccentBrush : Brushes.Transparent, Cursor = Cursors.Hand,
-                };
-                card.SetResourceReference(Border.BackgroundProperty, isSel ? "S262B35" : "S1F232B");
-                card.MouseEnter += (s, e) => { if (prof != selected) card.SetResourceReference(Border.BackgroundProperty, "S262B35"); };
-                card.MouseLeave += (s, e) => { if (prof != selected) card.SetResourceReference(Border.BackgroundProperty, "S1F232B"); };
-                card.MouseLeftButtonUp += (s, e) => { if (prof != selected) Select(prof); };
-
-                var g = new Grid();
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-                left.Children.Add(new TextBlock { Text = p.Name, FontSize = 15, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
-                var names = p.Displays == null ? "" : string.Join(" + ", p.Displays.Select(d => d.Name));
-                left.Children.Add(new TextBlock { Text = names, Foreground = SubBrush, FontSize = 12, Margin = new Thickness(0, 2, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis });
-                var chips = new WrapPanel { Margin = new Thickness(0, 7, 0, 0) };
-                if (p == active) chips.Children.Add(Chip("Active", GoodBrush));
-                if (p.Displays != null && p.Displays.Any(d => d.Hdr == "on")) chips.Children.Add(Chip("HDR", HdrBrush));
-                if (!string.IsNullOrEmpty(p.Hotkey)) chips.Children.Add(Chip(p.Hotkey, SubBrush));
-                if (chips.Children.Count > 0) left.Children.Add(chips);
-                g.Children.Add(left);
-
-                var right = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
-                var mini = new Canvas { Width = 64, Height = 38 };
-                DrawLayout(mini, p, true);
-                right.Children.Add(mini);
-                var play = new Button { Style = (Style)win.FindResource("GhostBtn"), Padding = new Thickness(6, 4, 6, 4), Margin = new Thickness(0, 6, 0, 0),
-                    HorizontalAlignment = HorizontalAlignment.Center, ToolTip = "Switch to " + p.Name, IsEnabled = !busy,
-                    Content = new TextBlock { Text = "", FontFamily = IconFont, FontSize = 13, Foreground = AccentBrush } };
-                play.Click += (s, e) => { ApplyProfile(prof); e.Handled = true; };
-                right.Children.Add(play);
-                Grid.SetColumn(right, 1);
-                g.Children.Add(right);
-                card.Child = g;
-                profileList.Children.Add(card);
+                bool chosen = p == selected, running = p == active;
+                string names = p.Displays == null ? "" : string.Join(" + ", p.Displays.Select(d => d.Name));
+                var shell = new Border { Margin = new Thickness(0, 1, 0, 1), CornerRadius = new CornerRadius(4) };
+                shell.SetResourceReference(Border.BackgroundProperty, chosen ? "S181B21" : "S111318");
+                shell.MouseEnter += (s, e) => { if (prof != selected) shell.SetResourceReference(Border.BackgroundProperty, "S181B21"); };
+                shell.MouseLeave += (s, e) => { if (prof != selected) shell.SetResourceReference(Border.BackgroundProperty, "S111318"); };
+                var grid = new Grid { MinHeight = 64 };
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(45) });
+                var select = new Button { Style = (Style)win.FindResource("RailBtn"), Tag = prof, ToolTip = names,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(8, 5, 2, 5) };
+                System.Windows.Automation.AutomationProperties.SetName(select, "Select " + p.Name + (running ? ", active" : ""));
+                System.Windows.Automation.AutomationProperties.SetAutomationId(select, "SelectProfile");
+                select.Click += (s, e) => { if (prof != selected) Select(prof); };
+                var content = new Grid();
+                content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(23) });
+                content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                var number = Caption((++ordinal).ToString("00"), chosen || running ? AccentBrush : SubBrush, 11);
+                number.FontFamily = OSDMono; number.VerticalAlignment = VerticalAlignment.Top; number.Margin = new Thickness(0, 3, 0, 0);
+                content.Children.Add(number);
+                var label = new StackPanel();
+                var title = Caption(p.Name, TextBrush, 15); title.FontWeight = FontWeights.SemiBold;
+                label.Children.Add(title);
+                var displays = Caption(names, SubBrush, 11.5); displays.Margin = new Thickness(0, 2, 0, 0);
+                label.Children.Add(displays);
+                var meta = new DockPanel { Margin = new Thickness(0, 3, 0, 0) };
+                if (running) {
+                    var state = Caption("Active", AccentBrush, 11); state.FontWeight = FontWeights.SemiBold;
+                    state.Margin = new Thickness(0, 0, 9, 0); DockPanel.SetDock(state, Dock.Left); meta.Children.Add(state);
+                }
+                var tags = new List<string>();
+                if (p.Displays != null && p.Displays.Any(d => d.Hdr == "on" && d.HdrSupported)) tags.Add("HDR");
+                if (!string.IsNullOrEmpty(p.Hotkey)) tags.Add(p.Hotkey);
+                if (tags.Count > 0) meta.Children.Add(Caption(string.Join("  \u00B7  ", tags), SubBrush, 11));
+                if (meta.Children.Count > 0) label.Children.Add(meta);
+                Grid.SetColumn(label, 1); content.Children.Add(label);
+                select.Content = content; grid.Children.Add(select);
+                var arrow = new System.Windows.Shapes.Path { Data = Geometry.Parse("M 2,1 L 9,5.5 L 2,10 Z"), Stroke = chosen ? AccentBrush : SubBrush, StrokeThickness = 1.2,
+                    StrokeLineJoin = PenLineJoin.Round, Stretch = Stretch.None, HorizontalAlignment = HorizontalAlignment.Center };
+                var quick = new Button { Style = (Style)win.FindResource("GhostBtn"), Tag = prof, Padding = new Thickness(5, 5, 5, 5),
+                    VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 2, 0), ToolTip = "Switch to " + p.Name, IsEnabled = !busy, Content = arrow };
+                System.Windows.Automation.AutomationProperties.SetName(quick, "Switch to " + p.Name);
+                System.Windows.Automation.AutomationProperties.SetAutomationId(quick, "SwitchProfile");
+                quick.Click += (s, e) => { ApplyProfile(prof); e.Handled = true; };
+                var tools = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+                var miniature = new Canvas { Width = 37, Height = 22, IsHitTestVisible = false, ClipToBounds = true };
+                DrawLayout(miniature, prof, true);
+                tools.Children.Add(miniature); tools.Children.Add(quick);
+                Grid.SetColumn(tools, 1); grid.Children.Add(tools);
+                if (running) grid.Children.Add(new Border { HorizontalAlignment = HorizontalAlignment.Left, Width = 2,
+                    Background = AccentBrush, Margin = new Thickness(0, 9, 0, 9), IsHitTestVisible = false });
+                if (focusProfile == p) focusTarget = focusId == "SwitchProfile" ? quick : select;
+                shell.Child = grid; profileList.Children.Add(shell);
             }
-        }
-
-        static Border Chip(string text, Brush color)
-        {
-            var c = ((SolidColorBrush)color).Color;
-            return new Border {
-                CornerRadius = new CornerRadius(5), Padding = new Thickness(7, 2, 7, 2), Margin = new Thickness(0, 0, 6, 0),
-                Background = new SolidColorBrush(Color.FromArgb(0x26, c.R, c.G, c.B)),
-                Child = new TextBlock { Text = text, Foreground = color, FontSize = 11, FontWeight = FontWeights.SemiBold },
-            };
+            if (focusTarget != null && focusTarget.IsEnabled) focusTarget.Focus();
         }
 
         // ---------------- detail ----------------
@@ -751,9 +805,7 @@ namespace DisplaySwap
             FillHotkeyBox(selected.Hotkey);
             suppressEvents = false;
 
-            int n = selected.Displays == null ? 0 : selected.Displays.Count;
-            bool isActive = selected == ActiveProfile();
-            detailSub.Text = (n == 1 ? "1 screen" : n + " screens") + (isActive ? "  ·  active now" : "");
+            // Refresh the saved readout alongside the active-state label in RenderList.
             applyBtn.IsEnabled = !busy; updateBtn.IsEnabled = !busy; newBtn.IsEnabled = !busy;
 
             preview.Children.Clear();
@@ -778,12 +830,12 @@ namespace DisplaySwap
             foreach (var d in audioDevs)
             {
                 var label = ShortAudio(d.Name) + (d.Active ? "" : d.Present ? "  (unplugged)" : "  (when its screen is on)");
-                soundBox.Items.Add(new ComboBoxItem { Content = label, Tag = d, ToolTip = d.Name });
+                soundBox.Items.Add(new ComboBoxItem { Content = label, Tag = d, ToolTip = d.Name, ContentTemplate = (DataTemplate)win.FindResource("TrimText") });
                 if (saved != null && d == saved) sel = soundBox.Items.Count - 1;
             }
             if (!string.IsNullOrEmpty(selected.AudioName) && saved == null)
             {
-                soundBox.Items.Add(new ComboBoxItem { Content = ShortAudio(selected.AudioName) + "  (not found)",
+                soundBox.Items.Add(new ComboBoxItem { Content = ShortAudio(selected.AudioName) + "  (not found)", ToolTip = selected.AudioName, ContentTemplate = (DataTemplate)win.FindResource("TrimText"),
                     Tag = new AudioDevice { Id = selected.AudioId, Name = selected.AudioName } });
                 sel = soundBox.Items.Count - 1;
             }
@@ -992,37 +1044,24 @@ namespace DisplaySwap
         {
             if (soundCard == null || soundIcon == null || soundLabelStack == null || channelsPanel == null ||
                 soundBox == null || spatialToggle == null || spatialBox == null || audioConflictText == null) return;
-            bool narrow = soundCard.ActualWidth < 560;
-            if (narrow)
-            {
-                Grid.SetRow(soundIcon, 0); Grid.SetColumn(soundIcon, 0); Grid.SetColumnSpan(soundIcon, 1); Grid.SetRowSpan(soundIcon, 1);
-                Grid.SetRow(soundLabelStack, 0); Grid.SetColumn(soundLabelStack, 1); Grid.SetColumnSpan(soundLabelStack, 3);
-                Grid.SetRow(channelsPanel, 1); Grid.SetColumn(channelsPanel, 1); Grid.SetColumnSpan(channelsPanel, 3);
-                channelsPanel.Margin = new Thickness(0, 8, 0, 0); channelsPanel.Width = 176; channelsPanel.HorizontalAlignment = HorizontalAlignment.Left;
-                Grid.SetRow(soundBox, 2); Grid.SetColumn(soundBox, 1); Grid.SetColumnSpan(soundBox, 3);
-                soundBox.Width = 300; soundBox.HorizontalAlignment = HorizontalAlignment.Left; soundBox.Margin = new Thickness(0, 8, 0, 0);
-                Grid.SetRow(spatialToggle, 3); Grid.SetColumn(spatialToggle, 1); Grid.SetColumnSpan(spatialToggle, 3);
-                spatialToggle.VerticalAlignment = VerticalAlignment.Center; spatialToggle.Margin = new Thickness(0, 8, 0, 0);
-                Grid.SetRow(spatialBox, 4); Grid.SetColumn(spatialBox, 1); Grid.SetColumnSpan(spatialBox, 3);
-                spatialBox.Width = 230; spatialBox.HorizontalAlignment = HorizontalAlignment.Left; spatialBox.VerticalAlignment = VerticalAlignment.Center;
-                spatialBox.Margin = new Thickness(0, 4, 0, 0);
-                Grid.SetRow(audioConflictText, 5); Grid.SetColumn(audioConflictText, 0); Grid.SetColumnSpan(audioConflictText, 4);
-            }
-            else
-            {
-                Grid.SetRow(soundIcon, 0); Grid.SetColumn(soundIcon, 0); Grid.SetColumnSpan(soundIcon, 1); Grid.SetRowSpan(soundIcon, 3);
-                Grid.SetRow(soundLabelStack, 0); Grid.SetColumn(soundLabelStack, 1); Grid.SetColumnSpan(soundLabelStack, 1);
-                Grid.SetRow(channelsPanel, 0); Grid.SetColumn(channelsPanel, 2); Grid.SetColumnSpan(channelsPanel, 1);
-                channelsPanel.Margin = new Thickness(6, 0, 0, 0); channelsPanel.Width = 176; channelsPanel.HorizontalAlignment = HorizontalAlignment.Left;
-                Grid.SetRow(soundBox, 0); Grid.SetColumn(soundBox, 3); Grid.SetColumnSpan(soundBox, 1);
-                soundBox.Width = 250; soundBox.HorizontalAlignment = HorizontalAlignment.Right; soundBox.Margin = new Thickness(6, 0, 0, 0);
-                Grid.SetRow(spatialToggle, 1); Grid.SetColumn(spatialToggle, 0); Grid.SetColumnSpan(spatialToggle, 2);
-                spatialToggle.VerticalAlignment = VerticalAlignment.Center; spatialToggle.HorizontalAlignment = HorizontalAlignment.Left; spatialToggle.Margin = new Thickness(0, 3, 0, 0);
-                Grid.SetRow(spatialBox, 1); Grid.SetColumn(spatialBox, 2); Grid.SetColumnSpan(spatialBox, 2);
-                spatialBox.Width = 230; spatialBox.HorizontalAlignment = HorizontalAlignment.Left; spatialBox.VerticalAlignment = VerticalAlignment.Center;
-                spatialBox.Margin = new Thickness(6, 3, 0, 0);
-                Grid.SetRow(audioConflictText, 2); Grid.SetColumn(audioConflictText, 0); Grid.SetColumnSpan(audioConflictText, 4);
-            }
+            bool narrow = soundCard.ActualWidth < 530;
+            Grid.SetRow(soundIcon, 0); Grid.SetColumn(soundIcon, 0); Grid.SetRowSpan(soundIcon, 1);
+            Grid.SetRow(soundLabelStack, 0); Grid.SetColumn(soundLabelStack, 1); Grid.SetColumnSpan(soundLabelStack, narrow ? 3 : 1);
+            Grid.SetRow(soundBox, narrow ? 1 : 0); Grid.SetColumn(soundBox, narrow ? 1 : 2); Grid.SetColumnSpan(soundBox, narrow ? 3 : 2);
+            soundBox.Width = narrow ? 250 : 236; soundBox.HorizontalAlignment = narrow ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+            soundBox.Margin = new Thickness(0, narrow ? 5 : 0, 0, 0);
+            int options = narrow ? 2 : 1;
+            Grid.SetRow(channelsPanel, options); Grid.SetColumn(channelsPanel, 1); Grid.SetColumnSpan(channelsPanel, narrow ? 3 : 1);
+            channelsPanel.Width = 176; channelsPanel.HorizontalAlignment = HorizontalAlignment.Left; channelsPanel.VerticalAlignment = VerticalAlignment.Top;
+            channelsPanel.Margin = new Thickness(0, 8, 0, 0);
+            Grid.SetRow(spatialToggle, narrow ? options + 1 : options); Grid.SetColumn(spatialToggle, narrow ? 1 : 2);
+            Grid.SetColumnSpan(spatialToggle, narrow ? 3 : 2); spatialToggle.HorizontalAlignment = HorizontalAlignment.Left;
+            spatialToggle.VerticalAlignment = VerticalAlignment.Top; spatialToggle.Margin = new Thickness(0, 8, 0, 0);
+            Grid.SetRow(spatialBox, narrow ? options + 2 : options); Grid.SetColumn(spatialBox, narrow ? 1 : 2);
+            Grid.SetColumnSpan(spatialBox, narrow ? 3 : 2); spatialBox.HorizontalAlignment = HorizontalAlignment.Left;
+            spatialBox.VerticalAlignment = VerticalAlignment.Top; spatialBox.Width = 230;
+            spatialBox.Margin = new Thickness(0, narrow ? 4 : 31, 0, 0);
+            Grid.SetRow(audioConflictText, 5); Grid.SetColumn(audioConflictText, 0); Grid.SetColumnSpan(audioConflictText, 4);
         }
 
         void UpdateAudioControls()
@@ -1164,8 +1203,8 @@ namespace DisplaySwap
 
         FrameworkElement DisplayRow(DisplaySetting s, List<string> iccs)
         {
-            var row = new Border { CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 12, 14, 12), Margin = new Thickness(0, 0, 0, 8) };
-            row.SetResourceReference(Border.BackgroundProperty, "S1F232B");
+            var row = new Border { Padding = new Thickness(1, 6, 2, 7), BorderThickness = new Thickness(0, 0, 0, 1) };
+            row.SetResourceReference(Border.BorderBrushProperty, "S2C313B");
             var g = new Grid();
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1178,9 +1217,11 @@ namespace DisplaySwap
             row.SizeChanged += (o, e) => {
                 // Same width rule for every row (HDR and non-HDR alike) so they all line up: icon + ~200 px
                 // name + refresh + HDR + profile pickers.
-                bool narrow = row.ActualWidth < 800;
+                bool narrow = row.ActualWidth < 682;
+                // Reserve the same three picker columns on wide rows, including displays without HDR.
+                ctl.Width = narrow ? double.NaN : 448;
                 Grid.SetRow(ctl, narrow ? 1 : 0); Grid.SetColumn(ctl, narrow ? 1 : 2); Grid.SetColumnSpan(ctl, narrow ? 2 : 1);
-                ctl.Margin = new Thickness(narrow ? -12 : 0, narrow ? 10 : 0, 0, 0);
+                ctl.Margin = new Thickness(narrow ? -12 : 0, narrow ? 7 : 0, 0, 0);
             };
 
             var icon = new TextBlock { Text = "", FontFamily = IconFont, FontSize = 22, Foreground = SubBrush,
@@ -1188,7 +1229,7 @@ namespace DisplaySwap
             g.Children.Add(icon);
 
             var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            info.Children.Add(new TextBlock { Text = s.Name, FontSize = 14, FontWeight = FontWeights.SemiBold });
+            info.Children.Add(new TextBlock { Text = s.Name, FontSize = 14, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, ToolTip = s.Name });
             var bits = new List<string> { s.Width + " × " + s.Height };
             if (s.X == 0 && s.Y == 0 && selected.Displays.Count > 1) bits.Add("main screen");
             var ld = live.FirstOrDefault(d => Switcher.Same(d.DevicePath, s.DevicePath));
@@ -1210,7 +1251,7 @@ namespace DisplaySwap
             // HDR on/off
             var hdrPanel = new StackPanel { Margin = new Thickness(12, 0, 0, 0) };
             hdrPanel.Children.Add(new TextBlock { Text = "HDR", Foreground = SubBrush, FontSize = 11, Margin = new Thickness(2, 0, 0, 4) });
-            var hdr = new ComboBox { Width = 130 };
+            var hdr = new ComboBox { Width = 108 };
             if (s.HdrSupported)
             {
                 hdr.Items.Add("On"); hdr.Items.Add("Off"); hdr.Items.Add("Don't change");
@@ -1227,7 +1268,7 @@ namespace DisplaySwap
             // HDR colour profile
             var profPanel = new StackPanel { Margin = new Thickness(12, 0, 0, 0) };
             profPanel.Children.Add(new TextBlock { Text = "HDR colour profile", Foreground = SubBrush, FontSize = 11, Margin = new Thickness(2, 0, 0, 4) });
-            var prof = new ComboBox { Width = 250 };
+            var prof = new ComboBox { Width = 202 };
             prof.Items.Add("Don't change");
             var items = new List<string>(iccs);
             if (!string.IsNullOrEmpty(s.Profile) && !items.Any(i => Switcher.Same(i, s.Profile))) items.Insert(0, s.Profile);
@@ -1235,7 +1276,7 @@ namespace DisplaySwap
             var named = items.Where(i => !i.StartsWith("HDR Calibrated Profile", StringComparison.OrdinalIgnoreCase) && !IsSystemProfile(i)).ToList();
             var dated = items.Where(i => i.StartsWith("HDR Calibrated Profile", StringComparison.OrdinalIgnoreCase))
                              .OrderByDescending(i => FileTime(i)).ToList();
-            foreach (var i in named.Concat(dated)) prof.Items.Add(new ComboBoxItem { Content = DisplayName(i), Tag = i });
+            foreach (var i in named.Concat(dated)) prof.Items.Add(new ComboBoxItem { Content = DisplayName(i), Tag = i, ToolTip = i, ContentTemplate = (DataTemplate)win.FindResource("TrimText") });
             prof.SelectedIndex = 0;
             for (int i = 1; i < prof.Items.Count; i++)
                 if (Switcher.Same((string)((ComboBoxItem)prof.Items[i]).Tag, s.Profile)) { prof.SelectedIndex = i; break; }
@@ -1315,47 +1356,73 @@ namespace DisplaySwap
             catch { return DateTime.MinValue; }
         }
 
-        /// <summary>Draw the screens of a profile, scaled to fit the canvas.</summary>
+        // A hardware elevation, not a generic tile: the saved desktop coordinates determine each
+        // glass panel's placement and proportions. The feet are drawn behind the glass, never in it.
+        static void MapLine(Canvas c, double x1, double y1, double x2, double y2, Brush stroke, double thickness)
+        {
+            var line = new Line { X1 = x1, Y1 = y1, X2 = x2, Y2 = y2, Stroke = stroke, StrokeThickness = thickness,
+                StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, IsHitTestVisible = false };
+            c.Children.Add(line);
+        }
+
         void DrawLayout(Canvas c, Profile p, bool mini)
         {
-            if (p.Displays == null || p.Displays.Count == 0) return;
-            double W = mini ? c.Width : c.ActualWidth, H = mini ? c.Height : c.ActualHeight;
-            if (double.IsNaN(W) || W <= 0) return;
-            double pad = mini ? 2 : 24;
-            int minX = p.Displays.Min(d => d.X), minY = p.Displays.Min(d => d.Y);
-            int maxX = p.Displays.Max(d => d.X + d.Width), maxY = p.Displays.Max(d => d.Y + d.Height);
-            double scale = Math.Min((W - pad * 2) / Math.Max(1, maxX - minX), (H - pad * 2) / Math.Max(1, maxY - minY));
-            double offX = (W - (maxX - minX) * scale) / 2, offY = (H - (maxY - minY) * scale) / 2;
-            double gap = mini ? 1 : 4;
-            foreach (var d in p.Displays)
+            if (p.Displays == null) return;
+            var screens = p.Displays.Where(d => d != null && d.Width > 0 && d.Height > 0).ToList();
+            if (screens.Count == 0) return;
+            double w = mini ? c.Width : c.ActualWidth, h = mini ? c.Height : c.ActualHeight;
+            if (!(w > 0 && h > 0)) return;
+            double px = mini ? 1.5 : 20, top = mini ? 1.5 : 19, bottom = mini ? 3 : 18;
+            double x0 = screens.Min(d => d.X), y0 = screens.Min(d => d.Y);
+            double dx = screens.Max(d => (double)d.X + d.Width) - x0, dy = screens.Max(d => (double)d.Y + d.Height) - y0;
+            double scale = Math.Min((w - px * 2) / dx, (h - top - bottom) / dy);
+            if (!(scale > 0)) return;
+            double ox = (w - dx * scale) / 2, oy = top + (h - top - bottom - dy * scale) / 2;
+            // Pitch-black OLED glass and a separate bezel, independent of the app theme.
+            var bezel = Freeze(new SolidColorBrush(Color.FromRgb(0x63, 0x63, 0x63)));
+            double gap = mini ? 0.7 : 2.5;
+            var panes = new List<UIElement>();
+            foreach (var d in screens)
             {
-                bool hdr = d.Hdr == "on";
-                bool main = d.X == 0 && d.Y == 0;
-                var r = new Border {
-                    Width = Math.Max(4, d.Width * scale - gap * 2), Height = Math.Max(4, d.Height * scale - gap * 2),
-                    CornerRadius = new CornerRadius(mini ? 2.5 : 8),
-                    Background = new LinearGradientBrush(Theme.Shade("2A303C"), Theme.Shade("222731"), 90),
-                    BorderBrush = main ? AccentBrush : LineBrush, BorderThickness = new Thickness(mini ? 1 : 1.5),
-                };
-                if (!mini)
+                bool main = d.X == 0 && d.Y == 0, tv = IsTv(d.Name);
+                double sw = Math.Max(1, d.Width * scale - gap * 2), sh = Math.Max(1, d.Height * scale - gap * 2);
+                double x = ox + (d.X - x0) * scale + gap, y = oy + (d.Y - y0) * scale + gap;
+                double foot = mini ? 1.4 : Math.Min(9, sh * 0.13);
+                if (sw > (mini ? 4 : 16) && sh > 4)
                 {
-                    var sp = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(6) };
-                    sp.Children.Add(new TextBlock { Text = d.Name, FontWeight = FontWeights.SemiBold, FontSize = 13, HorizontalAlignment = HorizontalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
-                    sp.Children.Add(new TextBlock { Text = d.Width + "×" + d.Height + " · " + ShownRate(d, live.FirstOrDefault(x => Switcher.Same(x.DevicePath, d.DevicePath))) + " Hz", Foreground = SubBrush, FontSize = 11.5, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2, 0, 6) });
-                    var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
-                    if (hdr) row.Children.Add(Chip("HDR", HdrBrush));
-                    if (main && p.Displays.Count > 1) row.Children.Add(Chip("Main", AccentBrush));
-                    sp.Children.Add(row);
-                    r.Child = new Viewbox { Child = sp, StretchDirection = StretchDirection.DownOnly };
+                    if (tv) {
+                        MapLine(c, x + sw * .17, y + sh, x + sw * .12, y + sh + foot, bezel, mini ? 1 : 2);
+                        MapLine(c, x + sw * .83, y + sh, x + sw * .88, y + sh + foot, bezel, mini ? 1 : 2);
+                    } else {
+                        MapLine(c, x + sw * .5, y + sh, x + sw * .5, y + sh + foot, bezel, mini ? 1 : 2);
+                        MapLine(c, x + sw * .37, y + sh + foot, x + sw * .63, y + sh + foot, bezel, mini ? 1 : 2);
+                    }
                 }
-                else if (hdr)
+                var inside = new Grid { ClipToBounds = true };
+                if (!mini && sw > 28 && sh > 20)
                 {
-                    r.Child = new Border { Height = 2, Background = HdrBrush, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(2, 0, 2, 2), CornerRadius = new CornerRadius(1) };
+                    var text = new StackPanel { Margin = new Thickness(5, 3, 5, 3), HorizontalAlignment = HorizontalAlignment.Center };
+                    var name = Caption(d.Name, TextBrush, 13); name.HorizontalAlignment = HorizontalAlignment.Center; name.FontWeight = FontWeights.SemiBold;
+                    text.Children.Add(name);
+                    int hz = ShownRate(d, live.FirstOrDefault(ld => Switcher.Same(ld.DevicePath, d.DevicePath)));
+                    var spec = Caption(d.Width + "\u00D7" + d.Height + (hz > 0 ? "  /  " + hz + " Hz" : ""), SubBrush, 11);
+                    spec.FontFamily = OSDMono; spec.HorizontalAlignment = HorizontalAlignment.Center; spec.Margin = new Thickness(0, 3, 0, 0); text.Children.Add(spec);
+                    var tags = new List<string>();
+                    if (main && screens.Count > 1) tags.Add("MAIN");
+                    if (d.HdrSupported && d.Hdr == "on") tags.Add("HDR");
+                    if (tags.Count > 0) {
+                        var tag = Caption(string.Join("  /  ", tags), main ? AccentBrush : HdrBrush, 10);
+                        tag.FontFamily = OSDMono; tag.Margin = new Thickness(0, 6, 0, 0); tag.HorizontalAlignment = HorizontalAlignment.Center; text.Children.Add(tag);
+                    }
+                    inside.Children.Add(new Viewbox { Child = text, StretchDirection = StretchDirection.DownOnly,
+                        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center });
                 }
-                Canvas.SetLeft(r, offX + (d.X - minX) * scale + gap);
-                Canvas.SetTop(r, offY + (d.Y - minY) * scale + gap);
-                c.Children.Add(r);
+                var pane = new Border { Width = sw, Height = sh, CornerRadius = new CornerRadius(mini ? 1 : 3),
+                    Background = Brushes.Black, BorderBrush = main ? AccentBrush : bezel,
+                    BorderThickness = new Thickness(mini ? 1 : 1.2), Child = inside, ToolTip = mini ? null : d.Name };
+                Canvas.SetLeft(pane, x); Canvas.SetTop(pane, y); panes.Add(pane);
             }
+            foreach (var pane in panes) c.Children.Add(pane);
         }
 
         // ---------------- actions ----------------
@@ -1640,7 +1707,7 @@ namespace DisplaySwap
         void PopulateTray(WF.ContextMenuStrip m)
         {
             m.Items.Clear();
-            m.Items.Add(new WF.ToolStripLabel("Switch to") { ForeColor = SD.Color.FromArgb(0x94, 0x9B, 0xA8) });
+            m.Items.Add(new WF.ToolStripLabel("Switch to") { ForeColor = SD.Color.FromArgb(0xA3, 0xAA, 0xB3) });
             var active = ActiveProfile();
             foreach (var p in store.Profiles)
             {
@@ -1847,6 +1914,12 @@ namespace DisplaySwap
         public static Color Shade(string hex, Color on)
         {
             var d = Hex(hex);
+            if (on == Colors.Black)
+            {
+                // Keep the default black theme neutral, without turning its surfaces blue-grey.
+                var level = Step(0, (d.R - Base.R + d.G - Base.G + d.B - Base.B) / 3);
+                return Color.FromRgb(level, level, level);
+            }
             return Color.FromRgb(Step(on.R, d.R - Base.R), Step(on.G, d.G - Base.G), Step(on.B, d.B - Base.B));
         }
         public static Color Shade(string hex) { return Shade(hex, bg); }
@@ -1948,7 +2021,7 @@ namespace DisplaySwap
             };
             if (owner != null && owner.IsVisible) { w.Owner = owner; w.WindowStartupLocation = WindowStartupLocation.CenterOwner; }
             else w.WindowStartupLocation = WindowStartupLocation.CenterScreen;
-            var sub = new SolidColorBrush(Color.FromRgb(0x94, 0x9B, 0xA8));
+            var sub = new SolidColorBrush(Color.FromRgb(0xA3, 0xAA, 0xB3));
             var sp = new StackPanel();
             sp.Children.Add(new TextBlock { Text = "Hotkey for '" + profileName + "'", FontSize = 20, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White });
             sp.Children.Add(new TextBlock {
@@ -1972,10 +2045,10 @@ namespace DisplaySwap
                 if (plain != null) cancel.Style = plain;
             }
             w.Content = new Border { Background = Theme.Brush("1F232B"), CornerRadius = new CornerRadius(14), Padding = new Thickness(28, 24, 28, 22),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0x5B, 0x8C, 0xFF)), BorderThickness = new Thickness(1.5), Child = sp, MinWidth = 420 };
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xA9, 0xD4, 0xFB)), BorderThickness = new Thickness(1.5), Child = sp, MinWidth = 420 };
 
             var bad = new SolidColorBrush(Color.FromRgb(0xFF, 0x8A, 0x80));
-            var good = new SolidColorBrush(Color.FromRgb(0x3D, 0xD6, 0x8C));
+            var good = new SolidColorBrush(Color.FromRgb(0xA8, 0xC8, 0xB7));
             w.PreviewKeyDown += (s, e) => {
                 e.Handled = true;
                 var key = e.Key == Key.System ? e.SystemKey : e.Key;
@@ -2032,7 +2105,7 @@ namespace DisplaySwap
             };
             if (owner != null && owner.IsVisible) { w.Owner = owner; w.WindowStartupLocation = WindowStartupLocation.CenterOwner; }
             else w.WindowStartupLocation = WindowStartupLocation.CenterScreen;
-            var sub = new SolidColorBrush(Color.FromRgb(0x94, 0x9B, 0xA8));
+            var sub = new SolidColorBrush(Color.FromRgb(0xA3, 0xAA, 0xB3));
             var line = Theme.Brush("343A46");
 
             var sp = new StackPanel();
@@ -2085,7 +2158,7 @@ namespace DisplaySwap
             var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 18, 0, 0) };
             btns.Children.Add(ok); btns.Children.Add(cancel); sp.Children.Add(btns);
             var frame = new Border { Background = Theme.Brush("1F232B"), CornerRadius = new CornerRadius(14), Padding = new Thickness(28, 24, 28, 22),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0x5B, 0x8C, 0xFF)), BorderThickness = new Thickness(1.5), Child = sp };
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xA9, 0xD4, 0xFB)), BorderThickness = new Thickness(1.5), Child = sp };
             w.Content = frame;
 
             bool fromHex = false;
@@ -2196,7 +2269,7 @@ namespace DisplaySwap
                 SizeToContent = SizeToContent.WidthAndHeight, WindowStartupLocation = WindowStartupLocation.CenterScreen,
                 ShowInTaskbar = true, Title = "DisplaySwap", FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
             };
-            var sub = new SolidColorBrush(Color.FromRgb(0x94, 0x9B, 0xA8));
+            var sub = new SolidColorBrush(Color.FromRgb(0xA3, 0xAA, 0xB3));
             var sp = new StackPanel();
             sp.Children.Add(new TextBlock { Text = title, FontSize = 20, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White });
             sp.Children.Add(new TextBlock { Text = body, TextWrapping = TextWrapping.Wrap, MaxWidth = 460, Foreground = sub, FontSize = 13, Margin = new Thickness(0, 8, 0, 14) });
@@ -2214,7 +2287,7 @@ namespace DisplaySwap
             var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 18, 0, 0) };
             btns.Children.Add(ok); btns.Children.Add(cancel); sp.Children.Add(btns);
             w.Content = new Border { Background = Theme.Brush("1F232B"), CornerRadius = new CornerRadius(14), Padding = new Thickness(28, 24, 28, 22),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0x5B, 0x8C, 0xFF)), BorderThickness = new Thickness(1.5), Child = sp };
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xA9, 0xD4, 0xFB)), BorderThickness = new Thickness(1.5), Child = sp };
             ok.Click += (s, e) => { result = boxes.Select(x => x.Text).ToArray(); w.Close(); };
             cancel.Click += (s, e) => w.Close();
             w.Loaded += (s, e) => { w.Activate(); if (boxes.Count > 0) boxes[0].Focus(); };
@@ -2236,7 +2309,7 @@ namespace DisplaySwap
             };
             var sp = new StackPanel();
             sp.Children.Add(new TextBlock { Text = title, FontSize = 20, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White });
-            sp.Children.Add(new TextBlock { Text = body, TextWrapping = TextWrapping.Wrap, MaxWidth = 420, Foreground = new SolidColorBrush(Color.FromRgb(0x94, 0x9B, 0xA8)), FontSize = 13, Margin = new Thickness(0, 8, 0, 16) });
+            sp.Children.Add(new TextBlock { Text = body, TextWrapping = TextWrapping.Wrap, MaxWidth = 420, Foreground = new SolidColorBrush(Color.FromRgb(0xA3, 0xAA, 0xB3)), FontSize = 13, Margin = new Thickness(0, 8, 0, 16) });
             for (int i = 0; i < options.Count; i++)
             {
                 int k = i;
@@ -2248,7 +2321,7 @@ namespace DisplaySwap
             cancel.Click += (s, e) => w.Close();
             sp.Children.Add(cancel);
             w.Content = new Border { Background = Theme.Brush("1F232B"), CornerRadius = new CornerRadius(14), Padding = new Thickness(28, 24, 28, 22),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0x5B, 0x8C, 0xFF)), BorderThickness = new Thickness(1.5), Child = sp, MinWidth = 400 };
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xA9, 0xD4, 0xFB)), BorderThickness = new Thickness(1.5), Child = sp, MinWidth = 400 };
             w.Loaded += (s, e) => w.Activate();
             w.ShowDialog();
             return result;
@@ -2267,14 +2340,14 @@ namespace DisplaySwap
                 ShowInTaskbar = true, Title = "DisplaySwap", FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
             };
             var t = new TextBlock { Text = title, FontSize = 20, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White };
-            var b = new TextBlock { Text = body, TextWrapping = TextWrapping.Wrap, MaxWidth = 420, Foreground = new SolidColorBrush(Color.FromRgb(0x94, 0x9B, 0xA8)), FontSize = 13, Margin = new Thickness(0, 8, 0, 20) };
+            var b = new TextBlock { Text = body, TextWrapping = TextWrapping.Wrap, MaxWidth = 420, Foreground = new SolidColorBrush(Color.FromRgb(0xA3, 0xAA, 0xB3)), FontSize = 13, Margin = new Thickness(0, 8, 0, 20) };
             var yesBtn = new Button { Content = yes, Padding = new Thickness(22, 8, 22, 8), Margin = new Thickness(0, 0, 10, 0), IsDefault = true };
             var noBtn = new Button { Content = no, Padding = new Thickness(22, 8, 22, 8), IsCancel = true };
             var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
             btns.Children.Add(yesBtn); btns.Children.Add(noBtn);
             var sp = new StackPanel(); sp.Children.Add(t); sp.Children.Add(b); sp.Children.Add(btns);
             w.Content = new Border { Background = Theme.Brush("1F232B"), CornerRadius = new CornerRadius(14), Padding = new Thickness(28, 24, 28, 22),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0x5B, 0x8C, 0xFF)), BorderThickness = new Thickness(1.5), Child = sp, MinWidth = 400 };
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xA9, 0xD4, 0xFB)), BorderThickness = new Thickness(1.5), Child = sp, MinWidth = 400 };
             yesBtn.Click += (s, e) => { result = true; w.Close(); };
             noBtn.Click += (s, e) => w.Close();
             w.Loaded += (s, e) => { w.Activate(); yesBtn.Focus(); };
@@ -2294,14 +2367,14 @@ namespace DisplaySwap
                 ShowInTaskbar = true, Title = "DisplaySwap", FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
             };
             var title = new TextBlock { Text = "Keep this display setup?", FontSize = 20, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White };
-            var sub = new TextBlock { Foreground = new SolidColorBrush(Color.FromRgb(0x94, 0x9B, 0xA8)), FontSize = 13, Margin = new Thickness(0, 6, 0, 18) };
+            var sub = new TextBlock { Foreground = new SolidColorBrush(Color.FromRgb(0xA3, 0xAA, 0xB3)), FontSize = 13, Margin = new Thickness(0, 6, 0, 18) };
             var keepBtn = new Button { Content = "Keep", Padding = new Thickness(22, 8, 22, 8), Margin = new Thickness(0, 0, 10, 0), IsDefault = true };
             var revertBtn = new Button { Content = "Go back", Padding = new Thickness(22, 8, 22, 8), IsCancel = true };
             var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
             btns.Children.Add(keepBtn); btns.Children.Add(revertBtn);
             var sp = new StackPanel(); sp.Children.Add(title); sp.Children.Add(sub); sp.Children.Add(btns);
             w.Content = new Border { Background = Theme.Brush("1F232B"), CornerRadius = new CornerRadius(14), Padding = new Thickness(28, 24, 28, 22),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0x5B, 0x8C, 0xFF)), BorderThickness = new Thickness(1.5), Child = sp, MinWidth = 380 };
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xA9, 0xD4, 0xFB)), BorderThickness = new Thickness(1.5), Child = sp, MinWidth = 380 };
             int left = seconds;
             Action upd = () => sub.Text = "Going back to the previous setup in " + left + " s";
             upd();
@@ -2344,7 +2417,7 @@ namespace DisplaySwap
         {
             var r = e.ImageRectangle; float d = 7f;
             e.Graphics.SmoothingMode = SD.Drawing2D.SmoothingMode.AntiAlias;
-            using (var b = new SD.SolidBrush(SD.Color.FromArgb(0x5B, 0x8C, 0xFF)))
+            using (var b = new SD.SolidBrush(SD.Color.FromArgb(0xA9, 0xD4, 0xFB)))
                 e.Graphics.FillEllipse(b, r.X + (r.Width - d) / 2f, r.Y + (r.Height - d) / 2f, d, d);
         }
         class DarkColors : WF.ProfessionalColorTable
@@ -2368,43 +2441,61 @@ namespace DisplaySwap
         }
     }
 
-    /// <summary>Draws the app icon (blue rounded square, white screen glyph).</summary>
+    /// <summary>The same two-screen mark supplies the app header and all icon sizes.</summary>
     public static class IconMaker
     {
-        static SD.Bitmap Render(int size)
+        static readonly Geometry Rear = Geometry.Parse("M 11,9.5 L 31,9.5 Q 34,9.5 34,12.5 L 34,26");
+        static readonly Geometry Front = Geometry.Parse("M 9.5,14 L 26,14 Q 29,14 29,17 L 29,25 Q 29,28 26,28 L 9.5,28 Q 6.5,28 6.5,25 L 6.5,17 Q 6.5,14 9.5,14 Z");
+        static readonly Geometry Stand = Geometry.Parse("M 17.75,28 L 17.75,32 M 12.75,32 L 22.75,32");
+
+        static SolidColorBrush Solid(byte r, byte g, byte b) { return new SolidColorBrush(Color.FromRgb(r, g, b)); }
+        static Pen Stroke(Brush brush, double width)
         {
-            var bmp = new SD.Bitmap(size, size, SD.Imaging.PixelFormat.Format32bppArgb);
-            using (var g = SD.Graphics.FromImage(bmp))
+            return new Pen(brush, width) {
+                StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round, LineJoin = PenLineJoin.Round
+            };
+        }
+
+        static DrawingGroup Mark(bool small)
+        {
+            var drawing = new DrawingGroup();
+            using (var dc = drawing.Open())
             {
-                g.SmoothingMode = SD.Drawing2D.SmoothingMode.AntiAlias;
-                g.TextRenderingHint = SD.Text.TextRenderingHint.AntiAliasGridFit;
-                float r = size * 0.22f, s = size - 1;
-                using (var path = new SD.Drawing2D.GraphicsPath())
-                {
-                    path.AddArc(0, 0, r * 2, r * 2, 180, 90); path.AddArc(s - r * 2, 0, r * 2, r * 2, 270, 90);
-                    path.AddArc(s - r * 2, s - r * 2, r * 2, r * 2, 0, 90); path.AddArc(0, s - r * 2, r * 2, r * 2, 90, 90);
-                    path.CloseFigure();
-                    using (var br = new SD.Drawing2D.LinearGradientBrush(new SD.PointF(0, 0), new SD.PointF(0, size), SD.Color.FromArgb(0x6E, 0x9B, 0xFF), SD.Color.FromArgb(0x42, 0x6F, 0xF0)))
-                        g.FillPath(br, path);
-                }
-                // screen glyph drawn with shapes so it doesn't depend on icon fonts
-                float w = size * 0.62f, h = size * 0.40f, x = (size - w) / 2, y = size * 0.22f, t = Math.Max(1.2f, size * 0.07f);
-                using (var pen = new SD.Pen(SD.Color.White, t) { LineJoin = SD.Drawing2D.LineJoin.Round })
-                {
-                    g.DrawRectangle(pen, x, y, w, h);
-                    g.DrawLine(pen, size / 2f, y + h, size / 2f, y + h + size * 0.12f);
-                    g.DrawLine(pen, size * 0.34f, y + h + size * 0.14f, size * 0.66f, y + h + size * 0.14f);
-                }
-                using (var hdr = new SD.SolidBrush(SD.Color.FromArgb(0xF5, 0xB9, 0x42)))
-                    g.FillRectangle(hdr, x + t, y + h - t * 1.6f, w * 0.45f, t * 0.9f);
+                dc.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, 40, 40));
+                dc.DrawRoundedRectangle(Solid(0x12, 0x14, 0x18), Stroke(Solid(0x47, 0x52, 0x60), small ? 1.5 : 0.9), new Rect(0.9, 0.9, 38.2, 38.2), 8.4, 8.4);
+                dc.DrawGeometry(null, Stroke(Solid(0x83, 0x9A, 0xAE), small ? 2.5 : 1.65), Rear);
+                var frontPen = Stroke(Solid(0xDA, 0xE5, 0xED), small ? 2.6 : 1.8);
+                dc.DrawGeometry(Brushes.Black, frontPen, Front);
+                dc.DrawGeometry(null, frontPen, Stand);
+                dc.DrawLine(Stroke(Solid(0xA9, 0xD4, 0xFB), small ? 2.8 : 2.0), new Point(10.5, 23.5), new Point(14.5, 23.5));
             }
-            return bmp;
+            drawing.Freeze();
+            return drawing;
+        }
+
+        public static ImageSource BrandImage()
+        {
+            var image = new DrawingImage(Mark(false));
+            image.Freeze();
+            return image;
         }
 
         static byte[] Png(int size)
         {
-            using (var b = Render(size)) using (var ms = new MemoryStream()) { b.Save(ms, SD.Imaging.ImageFormat.Png); return ms.ToArray(); }
+            var visual = new DrawingVisual();
+            using (var dc = visual.RenderOpen())
+            {
+                dc.PushTransform(new ScaleTransform(size / 40.0, size / 40.0));
+                dc.DrawDrawing(Mark(size <= 24));
+                dc.Pop();
+            }
+            var bmp = new RenderTargetBitmap(size, size, 96, 96, PixelFormats.Pbgra32);
+            bmp.Render(visual);
+            var png = new PngBitmapEncoder();
+            png.Frames.Add(BitmapFrame.Create(bmp));
+            using (var ms = new MemoryStream()) { png.Save(ms); return ms.ToArray(); }
         }
+
 
         /// <summary>Multi-size PNG-compressed .ico.</summary>
         public static byte[] IcoBytes()

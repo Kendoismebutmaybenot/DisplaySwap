@@ -38,7 +38,15 @@ function Compile-App($out, $extra) {
 }
 # pass 1 draws the icon, pass 2 embeds it
 Compile-App "$obj\iconpass.exe" @()
-& "$obj\iconpass.exe" --make-icon "$obj\DisplaySwap.ico" | Out-Null
+# The temporary icon compiler must not register itself as the installed copy for Playnite.
+$demoBefore = $env:DISPLAYSWAP_DEMO
+try {
+  $env:DISPLAYSWAP_DEMO = '1'
+  & "$obj\iconpass.exe" --make-icon "$obj\DisplaySwap.ico" | Out-Null
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$obj\DisplaySwap.ico" -PathType Leaf)) { throw "Building the DisplaySwap icon failed" }
+} finally {
+  $env:DISPLAYSWAP_DEMO = $demoBefore
+}
 Compile-App "$obj\app\DisplaySwap.exe" @("/win32icon:$obj\DisplaySwap.ico")
 Copy-Item "$root\LICENSE", "$root\THIRD-PARTY-NOTICES.md" "$obj\app"
 Compress-Archive -Path "$obj\app\*" -DestinationPath "$dist\DisplaySwap-v$version.zip"
